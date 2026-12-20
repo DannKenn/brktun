@@ -1,0 +1,119 @@
+#!/usr/sbin/nft -f
+#
+# BOOTSTRAP-scope egress policy. Loaded by the wdns controller as the FIRST
+# startup step, before D-Bus / warp-svc / GOST / Kresd are spawned, so no
+# child process ever runs without a policy loaded (no pre-policy window).
+#
+# Scope is deliberately narrower than "no policy" but wider than the
+# steady-state table in nft/egress.nft: it additionally allows the
+# controller's own TCP/443 probes (no tunnel exists yet) and DNS to the
+# sandbox-local stub below, while root operational traffic stays open.
+# Rationale, from packet-level evidence (never guessed):
+#
+# - warp-svc performs captive-portal detection (cloudflareportal.com,
+#   cloudflareok.com, cloudflarecp.com, captive.apple.com,
+#   www.msftconnecttest.com, connectivitycheck.gstatic.com) plus NTP
+#   (UDP/123 to time.cloudflare.com) during daemon startup, over eth0,
+#   as root, BEFORE any tunnel exists. Dropping that chatter wedges
+#   warp-svc in "Daemon Startup" permanently: cold boot with the strict
+#   table from t=0 never reaches control readiness.
+# - With portal traffic allowed, bootstrap was observed to complete
+#   (audit boot: 8s unpoliced window behaved identically for root).
+#   This file is therefore strictly tighter than the proven state.
+# - Root (warp-svc) operational DNS/NTP/HTTPS stays open in this scope,
+#   EXCEPT DNS is steered, not LAN-bound: cold-boot experiments proved
+#   daemon startup settles on successful answers from a sandbox-local
+#   RFC1918 stub (10.53.0.1, see rule note below) just as well as on
+#   direct-LAN answers -- while raw public-IP steering (ExtServers =
+#   1.1.1.1) never settles. Silent drops wedge it in "Daemon Startup"
+#   forever (plus collateral embedded-DNS damage), and fast ICMP refusal
+#   wedges it identically. There is no supported knob to disable the
+#   check (no --help surface, opaque binary). Kresd/GOST (UID "warp")
+#   behavior is untouched by this paragraph.
+# - The "warp"-UID containment is already active here: the only
+#   UID-1000 speaker this early is the controller itself (loopback DNS
+#   for its WAN probe). Kresd and GOST are not started until AFTER the
+#   strict table replaces this one, so no data-plane DNS can escape
+#   during the bootstrap scope.
+# - The controller's own probes are TCP/443-only, verified in our own
+#   source (no guessing): TCPWANProbe to cloudflare.com:443
+#   (cmd/brktun/main.go: wanProbeTarget) and HTTPTraceProbe to
+#   https://cloudflare.com/cdn-cgi/trace, plus the proxy probe which
+#   rides localhost GOST. Pre-tunnel there is no CloudflareWARP
+#   interface yet, so that probe traffic must leave via eth0: without
+#   the tcp/443 accept below, the WAN probe times out and startup
+#   stalls forever (observed: endless wan.unavailable i/o timeout).
+#   This accept covers the controller only (skuid "warp"); root
+#   follows the open operational path documented above.
+# - NTP (UDP/123, warp-svc daemon-start chatter to time.cloudflare.com)
+#   is denied here permanently outside loopback: cold boot and reconnect
+#   were both verified working with non-loopback NTP dropped, so it is
+#   not on the bootstrap critical path.
+# - Lifetime is bounded: nft/egress.nft (strict) replaces this table at
+#   TRANSITION, after Kresd proves recursive resolution and before the
+#   resolver handoff (system DNS moves to Kresd, the stub retires). The
+#   bootstrap scope is never reloaded afterwards: WARP recovery keeps the
+#   strict table and fails closed instead of reopening bootstrap DNS.
+# Atomic replacement: create-if-missing plus flush-first makes the single
+# nft transaction all-or-nothing (a failed load keeps the old table, so no
+# separate delete step exists anywhere in this path).
+add table inet wdns_egress
+flush table inet wdns_egress
+	table inet wdns_egress {
+	chain nat_output {
+		type nat hook output priority -100; policy accept;
+		meta nfproto ipv4 udp dport 123 redirect to :1123
+	}
+	chain input {
+		# Default-deny ingress (soak finding: every unsolicited underlay
+		# frame, e.g. the docker host's NetBIOS UDP 137/138 broadcasts, used
+		# to be accepted, and a stray TCP SYN was answered with an RST that
+		# egress let out). Admitted: loopback, replies/ICMP errors of flows
+		# we started (WARP tunnel + MASQUE replies, probes, stub upstream),
+		# the published services (kresd :53, GOST :1080, readiness :8081 for
+		# the dnsproxy consumer) and on-link IPv6 neighbour discovery. All
+		# else is dropped silently (no reject: no ICMP/RST reply) and
+		# counted, never logged per packet. ARP is not filtered by inet.
+		type filter hook input priority -10; policy drop;
+		iifname "lo" accept
+		ct state established,related accept
+		udp dport 53 accept
+		tcp dport 53 accept
+		tcp dport 1080 accept
+		tcp dport 8081 accept
+		ip6 nexthdr icmpv6 icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert } ip6 hoplimit 255 accept
+		counter drop comment "wdns-input-drop-unsolicited"
+	}
+	chain output {
+		type filter hook output priority 0; policy accept;
+		skuid "warp" oifname "lo" accept
+		skuid "warp" oifname "CloudflareWARP" accept
+		skuid "warp" tcp dport 443 accept
+		# Sandbox-local stub resolver at 10.53.0.1 (dummy interface,
+		# implemented in-process by the Go controller, forwarding only to
+		# 1.1.1.1/1.0.0.1). warp-svc discovers its "LAN resolver" from the
+		# ExtServers comment; the controller steers that signal (plus the
+		# nameservers) at this stub, so all bootstrap DNS lands there with
+		# zero LAN and zero embedded packets (VERDICT-BACKED: cold boot
+		# healthy ~10s, reconnect ~6s, warp-svc-restart recovery ~10s).
+		# Steering at raw 1.1.1.1 instead does NOT settle (endless portal
+		# re-checks): the daemon cross-checks resolver LAN-likeness.
+	# Root needs no stub rule (open in this scope). The stub itself runs
+	# inside the warp-UID controller process, so its public upstream
+	# leg needs the two explicit allows below: nothing else in this
+	# UID uses direct public DNS (the controller stub-resolves via
+	# 10.53.0.1; Kresd starts later and recurses through the tunnel
+	# once WARP is up, which the tunnel-interface accepts below cover).
+		skuid "warp" udp dport 53 ip daddr { 10.53.0.1 } accept
+		skuid "warp" tcp dport 53 ip daddr { 10.53.0.1 } accept
+		skuid "warp" udp dport 53 ip daddr { 1.1.1.1, 1.0.0.1 } accept
+		skuid "warp" tcp dport 53 ip daddr { 1.1.1.1, 1.0.0.1 } accept
+		udp dport 123 oifname != "lo" drop
+		skuid "warp" udp sport 53 accept
+		skuid "warp" tcp sport 53 accept
+		skuid "warp" tcp sport 1080 accept
+		# Only replies to inbound readiness connections may leave directly.
+		skuid "warp" tcp sport 8081 ct direction reply ct state established accept
+		skuid "warp" drop
+	}
+}

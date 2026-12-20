@@ -1,0 +1,965 @@
+diff --git a/README.md b/README.md
+index a09e48d..d2fa6f7 100644
+--- a/README.md
++++ b/README.md
+@@ -121,3 +121,32 @@ Start the server in foreground to see if it runs:
+ ```bash
+ knotd -c /etc/knot/knot.conf
+ ```
++
++## ML-DSA-44 DNSSEC validation experiment
++
++This branch adds **validation-only** support for DNSSEC algorithm 18 using
++OpenSSL's ML-DSA-44 provider implementation. It follows the
++[ML-DSA DNSSEC Internet-Draft](https://datatracker.ietf.org/doc/draft-westerbaan-dnssec-mldsa/)
++and the [FIPS 204](https://csrc.nist.gov/pubs/fips/204/final) ML-DSA algorithm;
++the DNSSEC algorithm assignment and wire profile remain draft-defined and are
++not a final interoperable standard.
++
++Building requires `libcrypto` from OpenSSL 3.5 or newer. Configure detects it
++through `pkg-config`; builds without it retain the existing algorithms but do
++not advertise algorithm 18 as supported. At runtime, the OpenSSL provider must
++expose `ML-DSA-44`. GnuTLS remains the backend for all existing DNSSEC
++algorithms.
++
++The implementation imports raw ML-DSA-44 DNSKEY public-key bytes, computes
++their DS records, and verifies RRSIGs. It does not generate keys, import
++private keys, or sign zones. A resolver must load this patched `libknot`;
++replacing or upgrading only the resolver binary does not enable the feature.
++The runtime must also provide OpenSSL 3.5 or newer with an `ML-DSA-44`
++provider. The test suite checks the draft's published DNSKEY/RRSIG vector,
++the expected SHA-256 DS for that key, and rejection of modified input,
++signatures, and malformed DNSKEYs. A resolver smoke test returned NOERROR with
++the AD bit for the valid ML-DSA-signed chain and SERVFAIL/DNSSEC Bogus for the
++invalid chain.
++
++Do not use this branch for production signing or rely on algorithm 18 without
++checking the current IETF draft and registry status.
+diff --git a/configure.ac b/configure.ac
+index f97be4b..39a29a9 100644
+--- a/configure.ac
++++ b/configure.ac
+@@ -205,6 +205,13 @@ PKG_CHECK_MODULES([gnutls], [gnutls >= 3.6.12], [
+ ], [
+   AS_IF([test "$enable_redis" != "module"], [AC_MSG_ERROR([GnuTLS library not found])])
+ ])
++PKG_CHECK_MODULES([openssl], [libcrypto >= 3.5.0], [
++    AC_DEFINE([HAVE_OPENSSL_MLDSA], [1], [OpenSSL ML-DSA-44 support available])
++], [
++    openssl_CFLAGS=""
++    openssl_LIBS=""
++])
++AM_CONDITIONAL([HAVE_OPENSSL_MLDSA], [test -n "$openssl_LIBS"])
+ 
+ # PKCS11 support
+ AC_ARG_ENABLE([pkcs11],
+diff --git a/src/libknot/Makefile.inc b/src/libknot/Makefile.inc
+index 8705f96..dd9f495 100755
+--- a/src/libknot/Makefile.inc
++++ b/src/libknot/Makefile.inc
+@@ -3,11 +3,11 @@ pkgconfig_DATA  += libknot.pc
+ 
+ libknot_la_CPPFLAGS = $(embedded_libngtcp2_CFLAGS) \
+                       $(AM_CPPFLAGS) $(CFLAG_VISIBILITY) $(lmdb_CFLAGS) \
+-                      $(gnutls_CFLAGS) ${fuzzer_CFLAGS}
++                      $(gnutls_CFLAGS) $(openssl_CFLAGS) ${fuzzer_CFLAGS}
+ libknot_la_LDFLAGS  = $(AM_LDFLAGS) $(libknot_VERSION_INFO) $(LDFLAG_EXCLUDE_LIBS) \
+                       ${fuzzer_LDFLAGS}
+ libknot_la_LIBADD   = $(libcontrib_LIBS) $(libemblmdb_LIBS) $(lmdb_LIBS) \
+-                      $(gnutls_LIBS) $(math_LIBS)
++                      $(gnutls_LIBS) $(openssl_LIBS) $(math_LIBS)
+ 
+ if EMBEDDED_LIBNGTCP2
+ libknot_la_LIBADD  += $(libembngtcp2_LIBS)
+@@ -111,6 +111,8 @@ libknot_la_SOURCES = \
+ 	libknot/dnssec/key/internal.h		\
+ 	libknot/dnssec/key/key.c		\
+ 	libknot/dnssec/key/keytag.c		\
++	libknot/dnssec/key/mldsa.c		\
++	libknot/dnssec/key/mldsa.h		\
+ 	libknot/dnssec/key/privkey.c		\
+ 	libknot/dnssec/key/privkey.h		\
+ 	libknot/dnssec/key/simple.c		\
+diff --git a/src/libknot/dnssec/key/algorithm.c b/src/libknot/dnssec/key/algorithm.c
+index 8a352d2..1b92de4 100644
+--- a/src/libknot/dnssec/key/algorithm.c
++++ b/src/libknot/dnssec/key/algorithm.c
+@@ -54,7 +54,13 @@ static const struct limits *get_limits(dnssec_key_algorithm_t algorithm)
+-#ifdef HAVE_MLDSA44
++#if defined(HAVE_OPENSSL_MLDSA)
++	static const struct limits MLDSA44 = {
++		.min = 128,
++		.max = 128,
++		.def = 128,
++	};
++#elif defined(HAVE_MLDSA44)
+ 	static const struct limits MLDSA44 = {
+-		.min = 10496,
+-		.max = 10496,
+-		.def = 10496,
++		.min = 10496,
++		.max = 10496,
++		.def = 10496,
+ 	};
+ #endif
+@@ -76,4 +82,4 @@ static const struct limits *get_limits(dnssec_key_algorithm_t algorithm)
+-#ifdef HAVE_MLDSA44
++#if defined(HAVE_MLDSA44) || defined(HAVE_OPENSSL_MLDSA)
+ 	case DNSSEC_KEY_ALGORITHM_MLDSA44:
+ 		return &MLDSA44;
+ #endif
+diff --git a/src/libknot/dnssec/key/ds.c b/src/libknot/dnssec/key/ds.c
+index 4e2072d..48452e0 100644
+--- a/src/libknot/dnssec/key/ds.c
++++ b/src/libknot/dnssec/key/ds.c
+@@ -82,7 +82,7 @@ int dnssec_key_create_ds(const dnssec_key_t *key,
+ 		return KNOT_INVALID_KEY_NAME;
+ 	}
+ 
+-	if (!key->public_key){
++	if (!dnssec_key_can_verify(key)) {
+ 		return KNOT_INVALID_PUBLIC_KEY;
+ 	}
+ 
+diff --git a/src/libknot/dnssec/key/internal.h b/src/libknot/dnssec/key/internal.h
+index 0bd6bfb..b273d1f 100644
+--- a/src/libknot/dnssec/key/internal.h
++++ b/src/libknot/dnssec/key/internal.h
+@@ -7,6 +7,9 @@
+ 
+ #include <gnutls/abstract.h>
+ #include <stdint.h>
++#ifdef HAVE_OPENSSL_MLDSA
++#include <openssl/types.h>
++#endif
+ 
+ #include "libknot/dnssec/key.h"
+ 
+@@ -18,6 +21,9 @@ struct dnssec_key {
+ 	dnssec_binary_t rdata;
+ 
+ 	gnutls_pubkey_t public_key;
++#ifdef HAVE_OPENSSL_MLDSA
++	EVP_PKEY *mldsa_public_key;
++#endif
+ 	gnutls_privkey_t private_key;
+ 	unsigned bits;
+ };
+diff --git a/src/libknot/dnssec/key/key.c b/src/libknot/dnssec/key/key.c
+index 73dcec7..d0fd74f 100644
+--- a/src/libknot/dnssec/key/key.c
++++ b/src/libknot/dnssec/key/key.c
+@@ -18,6 +18,7 @@
+ #include "libknot/dnssec/key/dnskey.h"
+ #include "libknot/dnssec/key/internal.h"
+ #include "libknot/dnssec/shared/keyid_gnutls.h"
++#include "libknot/dnssec/key/mldsa.h"
+ #include "libknot/dnssec/keystore.h"
+ #include "libknot/dnssec/keytag.h"
+ #include "libknot/dnssec/shared/shared.h"
+@@ -76,6 +77,10 @@ static void key_free_internals(dnssec_key_t *key)
+ 	key->private_key = NULL;
+ 
+ 	gnutls_pubkey_deinit(key->public_key);
++#ifdef HAVE_OPENSSL_MLDSA
++	dnssec_mldsa44_public_key_free(key->mldsa_public_key);
++	key->mldsa_public_key = NULL;
++#endif
+ 	key->public_key = NULL;
+ }
+ 
+@@ -262,6 +267,12 @@ static bool can_change_algorithm(dnssec_key_t *key, uint8_t algorithm)
+ {
+ 	assert(key);
+ 
++#ifdef HAVE_OPENSSL_MLDSA
++	if (key->mldsa_public_key) {
++		return algorithm == DNSSEC_KEY_ALGORITHM_MLDSA44;
++	}
++#endif
++
+ 	if (!key->public_key) {
+ 		return true;
+ 	}
+@@ -328,7 +339,11 @@ int dnssec_key_set_pubkey(dnssec_key_t *key, const dnssec_binary_t *pubkey)
+ 		return KNOT_EINVAL;
+ 	}
+ 
+-	if (key->public_key) {
++	if (key->public_key
++#ifdef HAVE_OPENSSL_MLDSA
++	    || key->mldsa_public_key
++#endif
++	) {
+ 		return KNOT_EEXIST;
+ 	}
+ 
+@@ -336,6 +351,26 @@ int dnssec_key_set_pubkey(dnssec_key_t *key, const dnssec_binary_t *pubkey)
+ 		return KNOT_INVALID_KEY_ALGORITHM;
+ 	}
+ 
++	if (dnssec_key_get_algorithm(key) == DNSSEC_KEY_ALGORITHM_MLDSA44) {
++#ifdef HAVE_OPENSSL_MLDSA
++		EVP_PKEY *new_key = NULL;
++		int result = dnssec_mldsa44_public_key_new(pubkey->data, pubkey->size,
++		                                          &new_key);
++		if (result != KNOT_EOK) {
++			return result;
++		}
++		result = dnskey_rdata_set_pubkey(&key->rdata, pubkey);
++		if (result != KNOT_EOK) {
++			dnssec_mldsa44_public_key_free(new_key);
++			return result;
++		}
++		key->mldsa_public_key = new_key;
++		return KNOT_EOK;
++#else
++		return KNOT_INVALID_KEY_ALGORITHM;
++#endif
++	}
++
+ 	int result = dnskey_rdata_set_pubkey(&key->rdata, pubkey);
+ 	if (result != KNOT_EOK) {
+ 		return result;
+@@ -353,7 +388,16 @@ int dnssec_key_set_pubkey(dnssec_key_t *key, const dnssec_binary_t *pubkey)
+ _public_
+ unsigned dnssec_key_get_size(const dnssec_key_t *key)
+ {
+-	if (!key || !key->public_key) {
++	if (!key) {
++		return 0;
++	}
++
++#ifdef HAVE_OPENSSL_MLDSA
++	if (key->mldsa_public_key) {
++		return DNSSEC_MLDSA44_KEY_BITS;
++	}
++#endif
++	if (!key->public_key) {
+ 		return 0;
+ 	}
+ 
+@@ -386,6 +430,11 @@ int dnssec_key_get_keyid(const dnssec_key_t *key, char **id)
+ 		return KNOT_EINVAL;
+ 	}
+ 
++#ifdef HAVE_OPENSSL_MLDSA
++	if (key->mldsa_public_key) {
++		return dnssec_mldsa44_keyid_hex(key->mldsa_public_key, id);
++	}
++#endif
+ 	return keyid_pubkey_hex(key->public_key, id);
+ }
+ 
+@@ -412,12 +461,28 @@ int dnssec_key_set_rdata(dnssec_key_t *key, const dnssec_binary_t *rdata)
+ 		return KNOT_EMALF;
+ 	}
+ 
+-	if (key->public_key) {
++	if (key->public_key
++#ifdef HAVE_OPENSSL_MLDSA
++	    || key->mldsa_public_key
++#endif
++	) {
+ 		return KNOT_EEXIST;
+ 	}
+ 
+ 	gnutls_pubkey_t new_pubkey = NULL;
++#ifdef HAVE_OPENSSL_MLDSA
++	EVP_PKEY *new_mldsa_key = NULL;
++	int result;
++	if (rdata->data[DNSKEY_RDATA_OFFSET_ALGORITHM] ==
++	    DNSSEC_KEY_ALGORITHM_MLDSA44) {
++		result = dnssec_mldsa44_public_key_from_dnskey(rdata,
++		                                               &new_mldsa_key);
++	} else {
++		result = dnskey_rdata_to_crypto_key(rdata, &new_pubkey);
++	}
++#else
+ 	int result = dnskey_rdata_to_crypto_key(rdata, &new_pubkey);
++#endif
+ 	if (result != KNOT_EOK) {
+ 		return result;
+ 	}
+@@ -425,12 +490,18 @@ int dnssec_key_set_rdata(dnssec_key_t *key, const dnssec_binary_t *rdata)
+ 	result = dnssec_binary_resize(&key->rdata, rdata->size);
+ 	if (result != KNOT_EOK) {
+ 		gnutls_pubkey_deinit(new_pubkey);
++#ifdef HAVE_OPENSSL_MLDSA
++		dnssec_mldsa44_public_key_free(new_mldsa_key);
++#endif
+ 		return result;
+ 	}
+ 
+ 	// commit result
+ 	memmove(key->rdata.data, rdata->data, rdata->size);
+ 	key->public_key = new_pubkey;
++#ifdef HAVE_OPENSSL_MLDSA
++	key->mldsa_public_key = new_mldsa_key;
++#endif
+ 
+ 	return KNOT_EOK;
+ }
+@@ -446,5 +517,9 @@ bool dnssec_key_can_sign(const dnssec_key_t *key)
+ _public_
+ bool dnssec_key_can_verify(const dnssec_key_t *key)
+ {
+-	return key && key->public_key;
++	return key && (key->public_key
++#ifdef HAVE_OPENSSL_MLDSA
++	               || key->mldsa_public_key
++#endif
++	);
+ }
+diff --git a/src/libknot/dnssec/key/mldsa.c b/src/libknot/dnssec/key/mldsa.c
+new file mode 100644
+index 0000000..44f4ca7
+--- /dev/null
++++ b/src/libknot/dnssec/key/mldsa.c
+@@ -0,0 +1,190 @@
++/*  Copyright (C) CZ.NIC, z.s.p.o. and contributors
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  For more information, see <https://www.knot-dns.cz/>
++ */
++
++#include <stdlib.h>
++#include <string.h>
++#include <gnutls/crypto.h>
++
++#include "contrib/string.h"
++#include "libknot/dnssec/key/dnskey.h"
++#include "libknot/dnssec/key/mldsa.h"
++#include "libknot/dnssec/shared/binary_wire.h"
++
++#ifdef HAVE_OPENSSL_MLDSA
++#include <openssl/core_names.h>
++#include <openssl/evp.h>
++#include <openssl/params.h>
++
++bool dnssec_mldsa44_available(void)
++{
++	EVP_PKEY_CTX *ctx = EVP_PKEY_CTX_new_from_name(NULL, "ML-DSA-44", NULL);
++	if (!ctx) {
++		return false;
++	}
++	EVP_PKEY_CTX_free(ctx);
++	return true;
++}
++
++int dnssec_mldsa44_public_key_new(const uint8_t *data, size_t size,
++                                  EVP_PKEY **key)
++{
++	if (!data || !key || size != DNSSEC_MLDSA44_PUBLIC_KEY_SIZE) {
++		return KNOT_INVALID_PUBLIC_KEY;
++	}
++	if (!dnssec_mldsa44_available()) {
++		return KNOT_INVALID_KEY_ALGORITHM;
++	}
++
++	EVP_PKEY_CTX *ctx = EVP_PKEY_CTX_new_from_name(NULL, "ML-DSA-44", NULL);
++	if (!ctx) {
++		return KNOT_INVALID_KEY_ALGORITHM;
++	}
++
++	OSSL_PARAM params[] = {
++		OSSL_PARAM_construct_octet_string(OSSL_PKEY_PARAM_PUB_KEY,
++		                                  (void *)data, size),
++		OSSL_PARAM_construct_end()
++	};
++	EVP_PKEY *new_key = NULL;
++	int result = EVP_PKEY_fromdata_init(ctx) == 1 &&
++	             EVP_PKEY_fromdata(ctx, &new_key, EVP_PKEY_PUBLIC_KEY,
++	                               params) == 1;
++	EVP_PKEY_CTX_free(ctx);
++	if (!result) {
++		EVP_PKEY_free(new_key);
++		return KNOT_INVALID_PUBLIC_KEY;
++	}
++
++	*key = new_key;
++	return KNOT_EOK;
++}
++
++int dnssec_mldsa44_public_key_from_dnskey(const dnssec_binary_t *rdata,
++                                          EVP_PKEY **key)
++{
++	if (!rdata || !rdata->data || rdata->size < DNSKEY_RDATA_OFFSET_PUBKEY) {
++		return KNOT_EMALF;
++	}
++
++	wire_ctx_t wire = binary_init(rdata);
++	uint16_t flags = wire_ctx_read_u16(&wire);
++	uint8_t protocol = wire_ctx_read_u8(&wire);
++	uint8_t algorithm = wire_ctx_read_u8(&wire);
++	if (!(flags & 0x0100) || protocol != 3 || algorithm != 18) {
++		return KNOT_INVALID_PUBLIC_KEY;
++	}
++
++	return dnssec_mldsa44_public_key_new(
++		rdata->data + DNSKEY_RDATA_OFFSET_PUBKEY,
++		rdata->size - DNSKEY_RDATA_OFFSET_PUBKEY, key);
++}
++
++int dnssec_mldsa44_keyid_hex(EVP_PKEY *key, char **id)
++{
++	if (!key || !id) {
++		return KNOT_EINVAL;
++	}
++
++	uint8_t public_key[DNSSEC_MLDSA44_PUBLIC_KEY_SIZE];
++	size_t public_key_size = 0;
++	if (EVP_PKEY_get_octet_string_param(key, OSSL_PKEY_PARAM_PUB_KEY,
++	                                    public_key, sizeof(public_key),
++	                                    &public_key_size) != 1 ||
++	    public_key_size != sizeof(public_key)) {
++		return KNOT_INVALID_KEY_ID;
++	}
++
++	uint8_t digest[20];
++	if (gnutls_hash_fast(GNUTLS_DIG_SHA1, public_key, public_key_size,
++	                     digest) < 0) {
++		return KNOT_INVALID_KEY_ID;
++	}
++
++	*id = bin_to_hex(digest, sizeof(digest), false);
++	return *id ? KNOT_EOK : KNOT_ENOMEM;
++}
++
++int dnssec_mldsa44_verify(EVP_PKEY *key, const uint8_t *data,
++                          size_t data_size, const uint8_t *signature,
++                          size_t signature_size)
++{
++	if (!key || (!data && data_size > 0) || !signature) {
++		return KNOT_EINVAL;
++	}
++
++	EVP_SIGNATURE *algorithm = EVP_SIGNATURE_fetch(NULL, "ML-DSA-44", NULL);
++	EVP_PKEY_CTX *ctx = EVP_PKEY_CTX_new_from_pkey(NULL, key, NULL);
++	if (!algorithm || !ctx) {
++		EVP_SIGNATURE_free(algorithm);
++		EVP_PKEY_CTX_free(ctx);
++		return KNOT_ECRYPTO;
++	}
++	if (EVP_PKEY_verify_message_init(ctx, algorithm, NULL) <= 0) {
++		EVP_SIGNATURE_free(algorithm);
++		EVP_PKEY_CTX_free(ctx);
++		return KNOT_ECRYPTO;
++	}
++
++	int result = EVP_PKEY_verify(ctx, signature, signature_size,
++	                            data, data_size);
++	EVP_SIGNATURE_free(algorithm);
++	EVP_PKEY_CTX_free(ctx);
++	if (result == 1) {
++		return KNOT_EOK;
++	}
++	return result == 0 ? KNOT_INVALID_SIGNATURE : KNOT_ERROR;
++}
++
++void dnssec_mldsa44_public_key_free(EVP_PKEY *key)
++{
++	EVP_PKEY_free(key);
++}
++#else
++bool dnssec_mldsa44_available(void)
++{
++	return false;
++}
++
++int dnssec_mldsa44_public_key_new(const uint8_t *data, size_t size,
++                                  EVP_PKEY **key)
++{
++	(void)data;
++	(void)size;
++	(void)key;
++	return KNOT_INVALID_KEY_ALGORITHM;
++}
++
++int dnssec_mldsa44_public_key_from_dnskey(const dnssec_binary_t *rdata,
++                                          EVP_PKEY **key)
++{
++	(void)rdata;
++	(void)key;
++	return KNOT_INVALID_KEY_ALGORITHM;
++}
++
++int dnssec_mldsa44_keyid_hex(EVP_PKEY *key, char **id)
++{
++	(void)key;
++	(void)id;
++	return KNOT_INVALID_KEY_ALGORITHM;
++}
++
++int dnssec_mldsa44_verify(EVP_PKEY *key, const uint8_t *data,
++                          size_t data_size, const uint8_t *signature,
++                          size_t signature_size)
++{
++	(void)key;
++	(void)data;
++	(void)data_size;
++	(void)signature;
++	(void)signature_size;
++	return KNOT_INVALID_KEY_ALGORITHM;
++}
++
++void dnssec_mldsa44_public_key_free(EVP_PKEY *key)
++{
++	(void)key;
++}
++#endif
+diff --git a/src/libknot/dnssec/key/mldsa.h b/src/libknot/dnssec/key/mldsa.h
+new file mode 100644
+index 0000000..6e198e2
+--- /dev/null
++++ b/src/libknot/dnssec/key/mldsa.h
+@@ -0,0 +1,34 @@
++/*  Copyright (C) CZ.NIC, z.s.p.o. and contributors
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  For more information, see <https://www.knot-dns.cz/>
++ */
++
++#pragma once
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#include "libknot/dnssec/binary.h"
++#include "libknot/errcode.h"
++
++#ifdef HAVE_OPENSSL_MLDSA
++#include <openssl/types.h>
++#else
++typedef struct evp_pkey_st EVP_PKEY;
++#endif
++
++#define DNSSEC_MLDSA44_PUBLIC_KEY_SIZE 1312
++#define DNSSEC_MLDSA44_SIGNATURE_SIZE  2420
++#define DNSSEC_MLDSA44_KEY_BITS        128
++
++bool dnssec_mldsa44_available(void);
++int dnssec_mldsa44_public_key_new(const uint8_t *data, size_t size,
++                                 EVP_PKEY **key);
++int dnssec_mldsa44_public_key_from_dnskey(const dnssec_binary_t *rdata,
++                                          EVP_PKEY **key);
++int dnssec_mldsa44_keyid_hex(EVP_PKEY *key, char **id);
++int dnssec_mldsa44_verify(EVP_PKEY *key, const uint8_t *data,
++                          size_t data_size, const uint8_t *signature,
++                          size_t signature_size);
++void dnssec_mldsa44_public_key_free(EVP_PKEY *key);
+diff --git a/src/libknot/dnssec/sign/sign.c b/src/libknot/dnssec/sign/sign.c
+index 3a8497d..ae4ab7d 100644
+--- a/src/libknot/dnssec/sign/sign.c
++++ b/src/libknot/dnssec/sign/sign.c
+@@ -15,6 +15,7 @@
+ #include "libknot/errcode.h"
+ #include "libknot/dnssec/key.h"
+ #include "libknot/dnssec/key/internal.h"
++#include "libknot/dnssec/key/mldsa.h"
+ #include "libknot/dnssec/shared/shared.h"
+ #include "libknot/dnssec/sign.h"
+ #include "libknot/dnssec/sign/der.h"
+@@ -189,4 +190,4 @@ static const algorithm_functions_t *get_functions(const dnssec_key_t *key)
+-#ifdef HAVE_MLDSA44
++#if defined(HAVE_MLDSA44) || defined(HAVE_OPENSSL_MLDSA)
+ 	case DNSSEC_KEY_ALGORITHM_MLDSA44:
+ 		return &eddsa_functions;
+ #endif
+@@ -219,6 +221,11 @@ static gnutls_sign_algorithm_t algo_dnssec2gnutls(dnssec_key_algorithm_t algorit
+ _public_
+ bool dnssec_algorithm_key_support(dnssec_key_algorithm_t algorithm)
+ {
++#ifdef HAVE_OPENSSL_MLDSA
++	if (algorithm == DNSSEC_KEY_ALGORITHM_MLDSA44) {
++		return dnssec_mldsa44_available();
++	}
++#endif
+ 	gnutls_sign_algorithm_t a = algo_dnssec2gnutls(algorithm);
+ 	return a != GNUTLS_SIGN_UNKNOWN && gnutls_sign_is_secure(a);
+ }
+@@ -353,6 +360,14 @@ int dnssec_sign_verify(dnssec_sign_ctx_t *ctx, bool sign_cmp, const dnssec_binar
+ 	if (!dnssec_key_can_verify(ctx->key)) {
+ 		return KNOT_NO_PUBLIC_KEY;
+ 	}
++#ifdef HAVE_OPENSSL_MLDSA
++	if (ctx->key->mldsa_public_key) {
++		return dnssec_mldsa44_verify(ctx->key->mldsa_public_key,
++		                             vpool_get_buf(&ctx->buffer),
++		                             vpool_get_length(&ctx->buffer),
++		                             signature->data, signature->size);
++	}
++#endif
+ 
+ 	gnutls_datum_t data = {
+ 		.data = vpool_get_buf(&ctx->buffer),
+diff --git a/tests/Makefile.am b/tests/Makefile.am
+index 2a9c9e3..4f25702 100644
+--- a/tests/Makefile.am
++++ b/tests/Makefile.am
+@@ -2,6 +2,7 @@ AM_CPPFLAGS = \
+ 	-include $(top_builddir)/src/config.h	\
+ 	-I$(top_srcdir)/src			\
+ 	$(gnutls_CFLAGS)			\
++	$(openssl_CFLAGS)			\
+ 	$(libkqueue_CFLAGS)			\
+ 	$(lmdb_CFLAGS)
+ 
+@@ -23,6 +24,7 @@ LDADD += \
+ 	$(top_builddir)/src/libemblmdb.la	\
+ 	$(top_builddir)/src/libzscanner.la	\
+ 	$(gnutls_LIBS)				\
++	$(openssl_LIBS)				\
+ 	$(lmdb_LIBS)
+ 
+ EXTRA_DIST = \
+@@ -159,6 +161,13 @@ check_PROGRAMS += \
+ 	libknot/test_yptrafo			\
+ 	libknot/test_wire
+ 
++if HAVE_OPENSSL_MLDSA
++check_PROGRAMS += libknot/test_dnssec_mldsa44
++libknot_test_dnssec_mldsa44_SOURCES = \
++	libknot/test_dnssec_mldsa44.c		\
++	libknot/mldsa44_vectors.h
++endif
++
+ if HAVE_DAEMON
+ check_PROGRAMS += \
+ 	libknot/test_db
+diff --git a/tests/libknot/mldsa44_vectors.h b/tests/libknot/mldsa44_vectors.h
+new file mode 100644
+index 0000000..d64e811
+--- /dev/null
++++ b/tests/libknot/mldsa44_vectors.h
+@@ -0,0 +1,76 @@
++/* ML-DSA-44 DNSSEC examples from draft-westerbaan-dnssec-mldsa-04. */
++static const char draft_mldsa44_dnskey_b64[] =
++	"17K0clSq4NtF55MNSpjSyX2PE5fReJ2voXAksxbpvslPyZRtQvGbeadBO7qjPnFJy0LtURVp"
++	"OsBB+suYit61/g4dhjEYSZW1ksOX0ilOLhT5CqQUujgmiZrEP0zMrLwm6agyuVEY1ctDPL75"
++	"ZgsAE44IF/YediyidMNq1VTrIqrBFi5KsBrLoeOMTv2PgLZbMz0PcuVd/nHOnB67mInnxWEG"
++	"wP1zgDoq7P6v3teqPLLO2lTRK9jNNqeM+XWUO0er0l6ICsRS5XQu0ejRqCr6huWQx1jBWuTS"
++	"hA2SvKGlCQ9ASWWX/KfYuVE/GhvabpUKqpjeRnUH1KT1pPBZkhZYLDVy9i7aiQWrNYFnDEoC"
++	"d3oz4Mpylf2PT/bRoKOnaD1l9fX3/GDaAj6CbF+SFEwC99G6EHWYdVPqk2f8122ZC3+pnNRa"
++	"/biDbUPkWfUYffBYR5cJoB6mg1k1+nBGCZDNPcG6QBupS6sd3kGsZ6szGdysoGBI1MTu8n7h"
++	"OpwX0FOPQw8tZC3CQVZg3niHfY2KvHJSOXjAQuQoX0MZhGxEEmJCl2hEwQ5Va6IVtacZ5Z0M"
++	"ayqW05hZBx/cws3nUkp77a5U6FsxjoVOj+Ky8+36yXGRKCcKr9HlBEw6T9r9n/MfkHhLjo5F"
++	"lhRKDa9YZRHT2ZYrnqla8Ze05fxg8rHtFd46W+9fib3HnZEFHZsoFudPpUUx79wcvnTUSIV/"
++	"R2vNWPIcC2U7O3ak4HamVZowJxhVXMY/dIWaq6uSXwI4YcqM0Pe62yhx9n1VMm10URNa1F9K"
++	"G6aRGPuyyKMO7JOS7z+XcGbJrdXHEMxkexUU0hfZWMcBfD6Q/SDATmdLkEhuk3CjGgAdMvRz"
++	"l55JBnSefkd/oLdFCPil8jeDErg8Jb04jKCw//dHi69CtxZn7arJfEaxKWQ+WG5bBVoMIRlG"
++	"1PNuZ1vtWGD6BCoxXZgmFk1qkjfDWl+/SVSQpb1N8ki5XEqud4S2BWcxZqxCRbW0sIKgnpMj"
++	"5i8geMW3Z4NEbe/XNq06NwLUmwiYRJAKYYMzl7xEGbMNepegs4fBkRR0xNQbU+Mql3rLbw6n"
++	"XbZbs55Z5wHnaVfe9vLURVnDGncSK1IE47XCGfFoixTtC8C4AbPm6C3NQ+nA6fQXRM2YFb0b"
++	"yIINi7Ej8E+s0bG2hd1aKxuNu/PtkzZw8JWhgLTxktCLELj6u9/MKyRRjjLuoKXgyQTKhEeA"
++	"CD87DNLQuLavZ7w1W5SUAl3HsKePqA46Lb/rUTKIUdYHgZjpSTZRrnh+wCUfkiujDp9R32Km"
++	"1yeEzz3SBTkxdt+jJKUSvZSXCjbdNKUUqGeR8Os28BRbCatkZRtKAxOymWEaKhxIiRYnWYdo"
++	"oxFAYLpEQ0ht9RUioc6IswmFwhb45u0XjdVnswSg1Mr7qIKig0LxepqiauWNtjAIPSw1j99W"
++	"bD9dYqQoVnvJ6ozpXKoPNUdLC/qPM5olCrTfzyCDvo7vvBBV4Y/hU3DuyyYFZtg/8GshGq7E"
++	"PKKbVMzQD4gVokZe8LRlFcx+QfMSTwnv/3OTCatYspoUWaALzlA46TjJZ49y6w5O5f2q5m2f"
++	"hXP8l/xCtJWfS/i2HXhDPoawM11ukZHE2L9IezkFwQjP1qwksM633LfPUfhNDtaHuV6uscUz"
++	"wG8NlwI9kqcIJYN7Wbpst9TlawqHwgOGKujzFbpZJejt76Z5NpoiAnZhUfFqll+fgeznbMBw"
++	"tVhp5NuXhM8FyDCzJCyDEg=="
++;
++
++static const char draft_mldsa44_rrsig_b64[] =
++	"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"
++;
+diff --git a/tests/libknot/test_dnssec_mldsa44.c b/tests/libknot/test_dnssec_mldsa44.c
+new file mode 100644
+index 0000000..a5fa17d
+--- /dev/null
++++ b/tests/libknot/test_dnssec_mldsa44.c
+@@ -0,0 +1,249 @@
++/*  Copyright (C) CZ.NIC, z.s.p.o. and contributors
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  For more information, see <https://www.knot-dns.cz/>
++ */
++
++#include <stdbool.h>
++#include <stdint.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include <gnutls/gnutls.h>
++#include <openssl/core_names.h>
++#include <openssl/evp.h>
++#include <tap/basic.h>
++
++#include "libknot/dnssec/binary.h"
++#include "libknot/dnssec/crypto.h"
++#include "libknot/errcode.h"
++#include "libknot/dnssec/key.h"
++#include "libknot/dnssec/key/dnskey.h"
++#include "libknot/dnssec/key/mldsa.h"
++#include "libknot/dnssec/sign.h"
++#include "mldsa44_vectors.h"
++
++static const uint8_t signed_data[] = "ML-DSA-44 DNSSEC verification test";
++
++static void check_draft_vector(void)
++{
++	gnutls_datum_t encoded_key = {
++		.data = (unsigned char *)draft_mldsa44_dnskey_b64,
++		.size = strlen(draft_mldsa44_dnskey_b64)
++	};
++	gnutls_datum_t decoded_key = { 0 };
++	gnutls_datum_t encoded_signature = {
++		.data = (unsigned char *)draft_mldsa44_rrsig_b64,
++		.size = strlen(draft_mldsa44_rrsig_b64)
++	};
++	gnutls_datum_t decoded_signature = { 0 };
++	bool decoded = gnutls_base64_decode2(&encoded_key, &decoded_key) ==
++	               GNUTLS_E_SUCCESS &&
++	               gnutls_base64_decode2(&encoded_signature,
++	                                     &decoded_signature) == GNUTLS_E_SUCCESS;
++	ok(decoded, "decode draft DNSKEY and RRSIG vectors");
++	if (!decoded) {
++		gnutls_free(decoded_key.data);
++		gnutls_free(decoded_signature.data);
++		return;
++	}
++
++	uint8_t signed_rrset[] = {
++		0x00, 0x0f, 0x12, 0x02, 0x00, 0x00, 0x0e, 0x10,
++		0x55, 0xd4, 0xfc, 0x60, 0x55, 0xb9, 0x4c, 0xe0,
++		0xe9, 0xb5, 0x07, 'e', 'x', 'a', 'm', 'p', 'l', 'e',
++		0x03, 'c', 'o', 'm', 0x00,
++		0x07, 'e', 'x', 'a', 'm', 'p', 'l', 'e',
++		0x03, 'c', 'o', 'm', 0x00, 0x00, 0x0f, 0x00, 0x01,
++		0x00, 0x00, 0x0e, 0x10, 0x00, 0x14, 0x00, 0x0a,
++		0x04, 'm', 'a', 'i', 'l', 0x07, 'e', 'x', 'a', 'm',
++		'p', 'l', 'e', 0x03, 'c', 'o', 'm', 0x00
++	};
++	dnssec_binary_t rdata = { 0 };
++	int result = dnssec_binary_alloc(
++		&rdata, DNSKEY_RDATA_OFFSET_PUBKEY + decoded_key.size);
++	ok(result == KNOT_EOK, "allocate draft DNSKEY RDATA");
++	if (result != KNOT_EOK) {
++		goto cleanup;
++	}
++	rdata.data[0] = 0x01;
++	rdata.data[1] = 0x01;
++	rdata.data[2] = 0x03;
++	rdata.data[3] = DNSSEC_KEY_ALGORITHM_MLDSA44;
++	memcpy(rdata.data + DNSKEY_RDATA_OFFSET_PUBKEY,
++	       decoded_key.data, decoded_key.size);
++
++	dnssec_key_t *key = NULL;
++	result = dnssec_key_new(&key);
++	ok(result == KNOT_EOK, "allocate draft DNSKEY");
++	if (result != KNOT_EOK) {
++		dnssec_binary_free(&rdata);
++		goto cleanup;
++	}
++	result = dnssec_key_set_rdata(key, &rdata);
++	ok(result == KNOT_EOK, "import draft ML-DSA-44 DNSKEY");
++	static const uint8_t example_name[] = {
++		7, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 3, 'c', 'o', 'm', 0
++	};
++	static const uint8_t expected_ds[] = {
++		0xe9, 0xb5, 0x12, 0x02, 0x81, 0x2c, 0xb1, 0xa2,
++		0x2a, 0xf0, 0x43, 0x80, 0xe2, 0xf7, 0x2d, 0x91,
++		0xc0, 0x6c, 0x14, 0xeb, 0x1a, 0x91, 0x8c, 0xf3,
++		0x00, 0x37, 0xa8, 0xa9, 0xc6, 0x74, 0x97, 0xe9,
++		0x26, 0x4b, 0x4b, 0xfa
++	};
++	dnssec_binary_t ds = { 0 };
++	int ds_result = dnssec_key_set_dname(key, example_name);
++	if (ds_result == KNOT_EOK) {
++		ds_result = dnssec_key_create_ds(key, DNSSEC_KEY_DIGEST_SHA256, &ds);
++	}
++	ok(ds_result == KNOT_EOK && ds.size == sizeof(expected_ds) &&
++	   memcmp(ds.data, expected_ds, sizeof(expected_ds)) == 0,
++	   "create DS from verification-only ML-DSA-44 DNSKEY");
++	dnssec_binary_free(&ds);
++
++	dnssec_sign_ctx_t *verify = NULL;
++	result = dnssec_sign_new(&verify, key);
++	ok(result == KNOT_EOK, "create draft RRSIG verifier");
++	if (result == KNOT_EOK) {
++		dnssec_binary_t input = {
++			.size = sizeof(signed_rrset),
++			.data = signed_rrset
++		};
++		dnssec_binary_t signature = {
++			.size = decoded_signature.size,
++			.data = decoded_signature.data
++		};
++		ok(dnssec_sign_add(verify, &input) == KNOT_EOK,
++		   "add canonical MX RRSIG input");
++		ok(decoded_key.size == DNSSEC_MLDSA44_PUBLIC_KEY_SIZE &&
++		   decoded_signature.size == DNSSEC_MLDSA44_SIGNATURE_SIZE &&
++		   dnssec_sign_verify(verify, false, &signature) == KNOT_EOK,
++		   "verify draft ML-DSA-44 RRSIG vector");
++		dnssec_sign_free(verify);
++	}
++
++	dnssec_key_free(key);
++	dnssec_binary_free(&rdata);
++cleanup:
++	gnutls_free(decoded_key.data);
++	gnutls_free(decoded_signature.data);
++}
++
++int main(void)
++{
++	plan_lazy();
++	dnssec_crypto_init();
++	check_draft_vector();
++
++	EVP_PKEY_CTX *keygen = EVP_PKEY_CTX_new_from_name(NULL, "ML-DSA-44", NULL);
++	EVP_PKEY *private_key = NULL;
++	ok(keygen != NULL, "ML-DSA-44 provider is available");
++	if (!keygen) {
++		return 1;
++	}
++	ok(EVP_PKEY_keygen_init(keygen) == 1 &&
++	   EVP_PKEY_generate(keygen, &private_key) == 1,
++	   "generate verification key");
++	EVP_PKEY_CTX_free(keygen);
++	if (!private_key) {
++		return 1;
++	}
++
++	uint8_t public_key[DNSSEC_MLDSA44_PUBLIC_KEY_SIZE];
++	size_t public_key_size = 0;
++	ok(EVP_PKEY_get_octet_string_param(private_key, OSSL_PKEY_PARAM_PUB_KEY,
++	                                   public_key, sizeof(public_key),
++	                                   &public_key_size) == 1 &&
++	   public_key_size == sizeof(public_key),
++	   "export raw DNSKEY public key");
++
++	uint8_t rdata_bytes[4 + DNSSEC_MLDSA44_PUBLIC_KEY_SIZE] = {
++		0x01, 0x01, 0x03, DNSSEC_KEY_ALGORITHM_MLDSA44
++	};
++	memcpy(rdata_bytes + 4, public_key, sizeof(public_key));
++	dnssec_binary_t rdata = {
++		.size = sizeof(rdata_bytes),
++		.data = rdata_bytes
++	};
++	dnssec_key_t *key = NULL;
++	ok(dnssec_key_new(&key) == KNOT_EOK, "allocate DNSKEY");
++	ok(dnssec_key_set_rdata(key, &rdata) == KNOT_EOK,
++	   "import ML-DSA-44 DNSKEY RDATA");
++	ok(dnssec_algorithm_key_support(DNSSEC_KEY_ALGORITHM_MLDSA44),
++	   "algorithm 18 is available for verification");
++	ok(dnssec_key_can_verify(key) && !dnssec_key_can_sign(key),
++	   "imported key is verification-only");
++	ok(dnssec_key_get_size(key) == DNSSEC_MLDSA44_KEY_BITS,
++	   "report ML-DSA-44 security strength");
++	dnssec_key_t *truncated_key = NULL;
++	int truncated_result = dnssec_key_new(&truncated_key);
++	dnssec_binary_t truncated_rdata = rdata;
++	truncated_rdata.size--;
++	if (truncated_result == KNOT_EOK) {
++		truncated_result = dnssec_key_set_rdata(truncated_key,
++		                                        &truncated_rdata);
++	}
++	ok(truncated_result == KNOT_INVALID_PUBLIC_KEY,
++	   "reject truncated ML-DSA-44 DNSKEY RDATA");
++	dnssec_key_free(truncated_key);
++
++	char *key_id = NULL;
++	ok(dnssec_key_get_keyid(key, &key_id) == KNOT_EOK && key_id != NULL,
++	   "derive DNSKEY identifier");
++	free(key_id);
++
++	EVP_PKEY_CTX *signer = EVP_PKEY_CTX_new_from_pkey(NULL, private_key, NULL);
++	EVP_SIGNATURE *signature_algorithm =
++		EVP_SIGNATURE_fetch(NULL, "ML-DSA-44", NULL);
++	size_t signature_size = 0;
++	ok(signer && signature_algorithm &&
++	   EVP_PKEY_sign_message_init(signer, signature_algorithm, NULL) == 1 &&
++	   EVP_PKEY_sign(signer, NULL, &signature_size,
++	                 signed_data, sizeof(signed_data) - 1) == 1 &&
++	   signature_size == DNSSEC_MLDSA44_SIGNATURE_SIZE,
++	   "size ML-DSA signature");
++	uint8_t *signature_bytes = malloc(signature_size);
++	ok(signature_bytes && EVP_PKEY_sign(signer, signature_bytes, &signature_size,
++	                                   signed_data, sizeof(signed_data) - 1) == 1,
++	   "sign canonical verification input");
++	EVP_SIGNATURE_free(signature_algorithm);
++	EVP_PKEY_CTX_free(signer);
++
++	dnssec_sign_ctx_t *verify = NULL;
++	ok(dnssec_sign_new(&verify, key) == KNOT_EOK, "create DNSSEC verifier");
++	dnssec_binary_t input = {
++		.size = sizeof(signed_data) - 1,
++		.data = (uint8_t *)signed_data
++	};
++	ok(dnssec_sign_add(verify, &input) == KNOT_EOK,
++	   "append DNSSEC signed data");
++	dnssec_binary_t signature = {
++		.size = signature_size,
++		.data = signature_bytes
++	};
++	ok(dnssec_sign_verify(verify, false, &signature) == KNOT_EOK,
++	   "verify valid ML-DSA-44 signature");
++	signature.size--;
++	ok(dnssec_sign_verify(verify, false, &signature) ==
++	   KNOT_INVALID_SIGNATURE, "reject truncated ML-DSA-44 signature");
++	signature.size++;
++
++	signature_bytes[0] ^= 1;
++	ok(dnssec_sign_verify(verify, false, &signature) == KNOT_INVALID_SIGNATURE,
++	   "reject modified ML-DSA-44 signature");
++	signature_bytes[0] ^= 1;
++
++	input.data = (uint8_t *)"modified canonical input";
++	input.size = strlen((char *)input.data);
++	ok(dnssec_sign_init(verify) == KNOT_EOK &&
++	   dnssec_sign_add(verify, &input) == KNOT_EOK &&
++	   dnssec_sign_verify(verify, false, &signature) == KNOT_INVALID_SIGNATURE,
++	   "reject signature over different canonical input");
++
++	dnssec_sign_free(verify);
++	dnssec_key_free(key);
++	free(signature_bytes);
++	EVP_PKEY_free(private_key);
++	dnssec_crypto_cleanup();
++	return 0;
++}

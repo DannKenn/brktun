@@ -1,0 +1,103 @@
+#!/usr/sbin/nft -f
+#
+# WireGuard-ONLY transport policy (WIREGUARD_ENABLED=true, WARP_ENABLED=false).
+# Loaded by the controller as its FIRST side effect, before any child
+# process exists, and never replaced by anything more permissive: wg0 is the
+# only egress, permanently. The WARP bootstrap/steady-state tables
+# (bootstrap*.nft, egress*.nft without "wgonly") are never used in this mode.
+#
+# Verifier markers (internal/runtime/netpath/egress_wgonly.go, VerifyWGOnlyPolicyContent,
+# checks the LIVE table, comments stripped, counters ignored):
+#   table inet wdns_egress            both IPv4 and IPv6 are covered (inet)
+#   chain output ... policy drop      default deny for EVERY uid incl. root
+#   oifname "lo" accept               loopback (Docker embedded DNS, services)
+#   oifname "wg0" accept              the tunnel: all payload leaves here
+#   <one peer rule> accept            "ip|ip6 daddr ENDPOINT udp dport PORT
+#                                      oifname UNDERLAY meta mark 1001 accept"
+#                                      the ONLY underlay exception, written
+#                                      by the controller (single writer) to
+#                                      /run/wg/wg-transport-peer.nft; marked
+#                                      packets only, so no process can use it
+#                                      (only the kernel's WireGuard socket
+#                                      carries fwmark 1001, see wdns-wg-setup)
+#   ct direction reply ... accept     replies to INBOUND-initiated flows only
+#                                      (published :53/:1080 answers); flows
+#                                      started locally are never "reply"
+#   wdns-wgonly-drop-v6 / -drop-all   explicit terminal output drops
+#   input ... policy drop             default deny for unsolicited ingress, see
+#                                      "Inbound" below; wdns-wgonly-drop-in
+# No DNS (53) and no NTP (123) accept exists for the underlay: resolution
+# happens through the tunnel (kresd) or loopback (Docker embedded DNS) only.
+# Nothing here is conditional on a uid, so root cannot bypass it either.
+#
+# Tunnel deletion: the peer rule and the wg0 accept never match anything the
+# routing table sends elsewhere. With wg0 gone, its routes vanish with it,
+# payload falls back to the underlay default route and meets the drops: no
+# leak window exists (proven with packet counters in the kernel tests).
+#
+# Inbound is default-deny too (input chain policy drop, soak finding: the
+# underlay used to ACCEPT every unsolicited frame, e.g. the docker host's
+# NetBIOS UDP 137/138 broadcasts, and even answered a stray TCP SYN with an
+# RST that the output "ct direction reply" accept let out). The input chain
+# admits exactly:
+#   iifname "lo" accept               loopback (kresd, GOST, probes, stub)
+#   iifname "wg0" ct state ... accept replies to flows we started through the
+#   iifname "wg0" drop                tunnel; NEW connections arriving THROUGH
+#                                      the tunnel are dropped so a VPN-side
+#                                      peer cannot use the open resolver or
+#                                      the proxy
+#   ct state established,related      replies to everything we started: the
+#                                      WireGuard handshake/transport replies,
+#                                      ICMP errors (PMTU) for our own flows
+#   <peer-in rules> accept            written by the controller (single
+#                                      writer) to /run/wg/wg-transport-peer-in.nft:
+#                                      "iifname UNDERLAY ip|ip6 saddr ENDPOINT
+#                                      udp sport PORT [udp dport LISTEN] accept",
+#                                      the ONLY unsolicited underlay ingress
+#                                      besides the published services: the
+#                                      peer's own handshake/keepalive/data
+#                                      after conntrack forgot the flow (rekey,
+#                                      idle > UDP timeout). WireGuard itself
+#                                      authenticates every packet and stays
+#                                      silent on garbage (no reply leak); an
+#                                      IPv6 endpoint adds on-link neighbour
+#                                      discovery (hop limit 255) on that device
+#   udp dport 53, tcp dport 53        published kresd (docker -p 5335:53)
+#   tcp dport 1080                    published GOST
+#   tcp dport 1081                    optional Hev SOCKS5
+#   tcp dport 8081                    readiness consumers on the Docker network
+#                                      (dnsproxy supervisor, /livez, /readyz)
+#   counter drop                      everything else is dropped SILENTLY (no
+#                                      reject, so no ICMP/RST reply) and
+#                                      counted ("wdns-wgonly-drop-in"), never
+#                                      logged per packet
+# Not admitted on purpose: ICMP echo (nothing needs to ping the gateway;
+# ICMP errors for our own flows are "related"), DHCP (containers have static
+# Docker addressing), IGMP/mDNS/NetBIOS/any other broadcast or multicast.
+#
+# Atomic replacement: create-if-missing plus flush-first makes the single nft
+# transaction all-or-nothing (a failed load keeps the old table).
+add table inet wdns_egress
+flush table inet wdns_egress
+table inet wdns_egress {
+	chain input {
+		type filter hook input priority -10; policy drop;
+		iifname "lo" accept
+		iifname "wg0" ct state established,related accept
+		iifname "wg0" drop
+		ct state established,related accept
+		include "/run/wg/wg-transport-peer-in.nft"
+		udp dport 53 accept
+		tcp dport { 53, 1080, 1081, 8081 } accept
+		counter drop comment "wdns-wgonly-drop-in"
+	}
+	chain output {
+		type filter hook output priority 0; policy drop;
+		oifname "lo" accept
+		oifname "wg0" accept
+		include "/run/wg/wg-transport-peer.nft"
+		ct direction reply ct state established accept
+		meta nfproto ipv6 counter drop comment "wdns-wgonly-drop-v6"
+		counter drop comment "wdns-wgonly-drop-all"
+	}
+}

@@ -1,0 +1,102 @@
+#!/usr/sbin/nft -f
+#
+# WG-BOOTSTRAP egress scope (ephemeral DNS-crutch design). Loaded after
+# bootstrap.nft and before wg0 is created; active while warp is CONNECTING
+# with wg0 up. Replaced by nft/egress-wg.nft once warp connects (and wg0
+# is torn down right after).
+#
+# Proven live (B1/B2): wg0 carries bootstrap DNS ONLY; warp data (MASQUE
+# racing) goes DIRECT. Forcing data through the tunnel collapses the VPN
+# exit under racing volume, so this scope ALLOWS the MASQUE port set
+# direct and contains ONLY DNS (plus NTP). No silent-failure risk: every
+# exception below was observed on the wire, none guessed.
+#
+# Peer endpoint IP/port AND the underlay device are injected at runtime via
+# /run/wg/wg-peer.nft (Go writes peer defines, the helper appends
+# UNDERLAY_DEV resolved from the live default route). No interface name is
+# hardcoded: container underlay names vary (eth0/eth1/custom).
+include "/run/wg/wg-peer.nft"
+
+add table inet wdns_egress
+flush table inet wdns_egress
+table inet wdns_egress {
+    chain input {
+        # Default-deny ingress, see nft/egress.nft. Additionally admitted
+        # here: the WireGuard peer's own unsolicited datagrams on the
+        # resolved underlay device (handshake/keepalive/data after conntrack
+        # forgot the flow); everything else unsolicited is dropped silently
+        # and counted.
+        type filter hook input priority -10; policy drop;
+        iifname "lo" accept
+        ct state established,related accept
+        iifname $UNDERLAY_DEV ip saddr $WG_PEER_IP udp sport $WG_PEER_PORT accept
+        udp dport 53 accept
+        tcp dport 53 accept
+        tcp dport 1080 accept
+        tcp dport 8081 accept
+        ip6 nexthdr icmpv6 icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert } ip6 hoplimit 255 accept
+        counter drop comment "wdns-input-drop-unsolicited"
+    }
+    chain output {
+        type filter hook output priority 0; policy accept;
+        # Allow loopback always (Docker embedded DNS 127.0.0.11, which the
+        # controller probes use before any tunnel exists).
+        oifname "lo" accept
+        # Allow wg0 egress: DNS-only by routing (only resolver /32s point
+        # here). First-match wins over the DNS drops below.
+        oifname "wg0" accept
+        # Allow in-tunnel traffic (establishment + connectivity checks):
+        # warp-svc runs as root here, so no skuid scope (unlike the
+        # non-WG file). Without this, established tunnels die on their
+        # first in-tunnel DNS check and racing never commits (observed
+        # live, EP9: SOF then DNSLookupFailed teardown). The interface
+        # exists only while warp itself established it.
+        oifname "CloudflareWARP" accept
+        # Allow WG peer handshake UDP (underlay — needed before wg0 is up).
+        # Narrowed to WireGuard's own marked packets on the resolved
+        # underlay interface: unmarked traffic to the same IP/port is
+        # still dropped.
+        ip daddr $WG_PEER_IP udp dport $WG_PEER_PORT oifname $UNDERLAY_DEV meta mark 1001 accept
+        # Allow warp MASQUE racing DIRECT (observed ports, TCP+UDP): edge
+        # 443 plus the racing fallbacks warp cycles (4500/8095/8443).
+        # Port-scoped, not destination-scoped: edge VIPs are anycast and
+        # shift (162.159.x, 104.16.x observed).
+        tcp dport { 443, 4500, 8095, 8443 } accept
+        udp dport { 443, 4500, 8095, 8443 } accept
+        # DNS containment (UID-independent): DNS leaves only via loopback
+        # (above), the tunnel (above), or the sandbox stub below. The
+        # 127.0.0.2/127.0.0.3 shim to the elected resolver is owned by
+        # wdns-wg-setup (its own table, installed and flushed atomically
+        # with the routes); no DNAT lives in controller policy. Anything
+        # else port-53 is dropped: no WAN fallback while wg0 is down
+        # (B2-A packet proof).
+        # Sandbox-local stub resolver (system resolv.conf points here):
+        # warp-svc LAN discovery, controller probes and Go clients resolve
+        # through the stub during bootstrap like everyone else. Killed
+        # stub leg = hanging system DNS = racing that never settles
+        # (observed live, EP3).
+        udp dport 53 ip daddr 10.53.0.1 accept
+        tcp dport 53 ip daddr 10.53.0.1 accept
+        udp dport 53 drop
+        tcp dport 53 drop
+        udp dport 123 oifname != "lo" drop
+        # kresd/GOST answering their own listening sockets is not egress
+        # leakage: a reply carries the fixed service source port to whoever
+        # asked (LAN clients during bootstrap), not an upstream the service
+        # chose. Narrow to the service UID + fixed sports.
+        skuid "warp" udp sport 53 accept
+        skuid "warp" tcp sport 53 accept
+        skuid "warp" tcp sport 1080 accept
+        # Only replies to inbound readiness connections may leave directly.
+        skuid "warp" tcp sport 8081 ct direction reply ct state established accept
+        # Captive-portal HTTP checks (warp-svc, root): cloudflareportal,
+        # msftconnecttest, apple/gstatic probes over direct port 80. They
+        # MUST test the direct path (tunnel would defeat detection) and
+        # post-drop reconnects stall without them (observed live: timeouts
+        # -> Unable, never recommit). Parity with the proven non-WG
+        # bootstrap (default-accept there). No identity material flows.
+        skuid "root" tcp dport 80 accept
+        # Block all other direct WAN egress (all UIDs including root).
+        drop
+    }
+}

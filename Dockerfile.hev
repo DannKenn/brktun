@@ -1,0 +1,81 @@
+# syntax=docker/dockerfile:1.7
+
+ARG KNOT_IMAGE_DIGEST=sha256:5d7deac5c7c718ffce3cac6ac407dcea3a5f3d146f41a36cbfe467cc3ac249b0
+
+FROM --platform=$BUILDPLATFORM cznic/knot-resolver@${KNOT_IMAGE_DIGEST} AS hev-build
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+
+ARG BUILDARCH
+ARG TARGETARCH
+ARG HEV_VERSION=2.15.0
+ARG HEV_SOURCE_COMMIT=80ab3bffceb6dc9fee1e8f4cad7e54c9dd480127
+ARG HEV_SOURCE_URL=https://github.com/heiher/hev-socks5-server/archive/refs/tags/2.15.0.tar.gz
+ARG HEV_SOURCE_SHA256=24b546195aa434c73e0002982e3ce8417053b13b8bc097be9ad539519ba7e856
+ARG HEV_CORE_COMMIT=d9c3901151692cd890f4a441f84d7c9cdb84540a
+ARG HEV_CORE_SHA256=a2565b7e09d02b89d9b4743964fc26adea8035fe128a0617105d161a358de33b
+ARG HEV_TASK_COMMIT=9d9ecaeda89b063111def23cce37c4737a5c177d
+ARG HEV_TASK_SHA256=5ba7a77697ba1b4f90c462a08a2bf81bb4f10378bc7be5e78ba9cabe05f35022
+ARG HEV_YAML_COMMIT=0c82efd10dc67b9e7f159d2c7f5d1dc3c1b5bc11
+ARG HEV_YAML_SHA256=f61eb7e3b3365c8173fc7cb7e6e9e8aa22cb7e35edf7e5247f7f27d1531a7d14
+
+WORKDIR /src/hev
+# hadolint ignore=DL3015
+RUN set -eux; \
+    export DEBIAN_FRONTEND=noninteractive; \
+    apt-get update; \
+    if [ "${BUILDARCH}" = "${TARGETARCH}" ]; then \
+      apt-get install -y --no-install-recommends \
+        curl=8.14.1-2+deb13u7 \
+        gcc=4:14.2.0-1 \
+        libc6-dev=2.41-12+deb13u6 \
+        make=4.4.1-2; \
+      cross_prefix=""; \
+    elif [ "${TARGETARCH}" = "arm64" ]; then \
+      apt-get install -y --no-install-recommends \
+        curl=8.14.1-2+deb13u7 \
+        gcc-aarch64-linux-gnu=4:14.2.0-1 \
+        libc6-dev-arm64-cross=2.41-11cross1 \
+        make=4.4.1-2; \
+      cross_prefix="aarch64-linux-gnu-"; \
+    elif [ "${TARGETARCH}" = "amd64" ]; then \
+      apt-get install -y --no-install-recommends \
+        curl=8.14.1-2+deb13u7 \
+        gcc-x86-64-linux-gnu=4:14.2.0-1 \
+        libc6-dev-amd64-cross=2.41-11cross1 \
+        make=4.4.1-2; \
+      cross_prefix="x86_64-linux-gnu-"; \
+    else \
+      echo "unsupported target arch: ${TARGETARCH}" >&2; exit 1; \
+    fi; \
+    curl --retry 5 --retry-all-errors --retry-delay 3 --max-time 180 -fsSL "${HEV_SOURCE_URL}" -o /tmp/hev.tar.gz; \
+    echo "${HEV_SOURCE_SHA256}  /tmp/hev.tar.gz" | sha256sum -c -; \
+    curl --retry 5 --retry-all-errors --retry-delay 3 --max-time 180 -fsSL "https://github.com/heiher/hev-socks5-core/archive/${HEV_CORE_COMMIT}.tar.gz" -o /tmp/core.tar.gz; \
+    echo "${HEV_CORE_SHA256}  /tmp/core.tar.gz" | sha256sum -c -; \
+    curl --retry 5 --retry-all-errors --retry-delay 3 --max-time 180 -fsSL "https://github.com/heiher/hev-task-system/archive/${HEV_TASK_COMMIT}.tar.gz" -o /tmp/task.tar.gz; \
+    echo "${HEV_TASK_SHA256}  /tmp/task.tar.gz" | sha256sum -c -; \
+    curl --retry 5 --retry-all-errors --retry-delay 3 --max-time 180 -fsSL "https://github.com/heiher/yaml/archive/${HEV_YAML_COMMIT}.tar.gz" -o /tmp/yaml.tar.gz; \
+    echo "${HEV_YAML_SHA256}  /tmp/yaml.tar.gz" | sha256sum -c -; \
+    tar -xzf /tmp/hev.tar.gz --strip-components=1 -C /src/hev; \
+    tar -xzf /tmp/core.tar.gz --strip-components=1 -C /src/hev/src/core; \
+    tar -xzf /tmp/task.tar.gz --strip-components=1 -C /src/hev/third-part/hev-task-system; \
+    tar -xzf /tmp/yaml.tar.gz --strip-components=1 -C /src/hev/third-part/yaml; \
+    rm -f /tmp/hev.tar.gz /tmp/core.tar.gz /tmp/task.tar.gz /tmp/yaml.tar.gz; \
+    rev_id="$(printf '%s' "${HEV_SOURCE_COMMIT}" | cut -c1-7)"; \
+    make -j"$(nproc)" CROSS_PREFIX="${cross_prefix}" REV_ID="${rev_id}"; \
+    install -d -m 0755 /out; \
+    install -m 0755 /src/hev/bin/hev-socks5-server /out/hev-socks5-server; \
+    rm -rf /var/lib/apt/lists/* /src/hev
+
+FROM scratch
+ARG HEV_VERSION=2.15.0
+ARG HEV_SOURCE_COMMIT=80ab3bffceb6dc9fee1e8f4cad7e54c9dd480127
+LABEL org.opencontainers.image.title="wdns-hev"
+LABEL org.opencontainers.image.authors="Berkian"
+LABEL org.opencontainers.image.hev-version="${HEV_VERSION}"
+LABEL org.opencontainers.image.hev-source-commit="${HEV_SOURCE_COMMIT}"
+COPY --from=hev-build --chmod=0755 /out/hev-socks5-server /out/hev-socks5-server
+COPY licenses/hev-socks5-server/LICENSE /usr/share/doc/brktun/licenses/hev-socks5-server/LICENSE
+COPY licenses/hev-socks5-core/LICENSE /usr/share/doc/brktun/licenses/hev-socks5-core/LICENSE
+COPY licenses/hev-task-system/LICENSE /usr/share/doc/brktun/licenses/hev-task-system/LICENSE
+COPY licenses/hev-yaml/License /usr/share/doc/brktun/licenses/hev-yaml/License
+ENTRYPOINT ["/out/hev-socks5-server"]

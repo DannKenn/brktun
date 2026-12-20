@@ -1,0 +1,34 @@
+# WireGuard + Hev backend overlay for the HFP standby stack.
+# Combine with docker-compose.hfp.yml; the default WARP/GOST standby
+# profile remains unchanged.
+#
+# Provide separate wg-quick configuration files before starting the stack:
+#   ./hot-wg0.conf and ./cold-wg0.conf (read-only mounts in each backend).
+# Also set primary: hot:1081 and standby: cold:1081 in ./hfp.config.yaml
+# (Hev listens on port 1081 instead of GOST's 1080).
+#   BRKTUN_IMAGE=brktun:wg-hev \
+#     docker compose -f docker-compose.hfp.yml -f docker-compose.hfp.wg-hev.yml up -d
+
+services:
+  hot:
+    environment:
+      WARP_ENABLED: "false"
+      WIREGUARD_ENABLED: "true"
+      GOST_ENABLED: "false"
+      HEV_ENABLED: "true"
+      HEV_LISTEN_ADDRESS: "0.0.0.0"
+    volumes:
+      - ./hot-wg0.conf:/etc/wireguard/wg0.conf:ro
+
+  cold:
+    environment:
+      WARP_ENABLED: "false"
+      WIREGUARD_ENABLED: "true"
+      GOST_ENABLED: "false"
+      HEV_ENABLED: "true"
+      HEV_LISTEN_ADDRESS: "0.0.0.0"
+    volumes:
+      - ./cold-wg0.conf:/etc/wireguard/wg0.conf:ro
+
+  brk-hfp:
+    command: ["-config", "/etc/hfp/config.yaml"]

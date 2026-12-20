@@ -1,0 +1,31 @@
+#!/usr/sbin/nft -f
+#
+# DENY-ALL policy (WARP_ENABLED=false, WIREGUARD_ENABLED=false): the safe
+# disabled mode. No transport exists, so the namespace gets NO egress at all.
+# Loaded by the controller as its only action; no child process, no wg0, no
+# WARP is ever started in this mode.
+#
+# Verifier markers (internal/runtime/netpath/egress_wgonly.go, VerifyDenyAllPolicyContent,
+# checks the LIVE table, comments stripped, counters ignored):
+#   table inet wdns_egress            IPv4 and IPv6 both covered (inet)
+#   chain output ... policy drop      default deny for EVERY uid incl. root
+#   oifname "lo" accept               the ONLY accept in the whole table
+#   wdns-none-drop-all                explicit terminal drop
+# There are no exceptions: no underlay peer rule, no DNS, no NTP, no
+# established/related carve-out. Input is dropped too (nothing listens).
+#
+# Atomic replacement: create-if-missing plus flush-first makes the single nft
+# transaction all-or-nothing (a failed load keeps the old table).
+add table inet wdns_egress
+flush table inet wdns_egress
+table inet wdns_egress {
+	chain input {
+		type filter hook input priority -10; policy drop;
+		iifname "lo" accept
+	}
+	chain output {
+		type filter hook output priority 0; policy drop;
+		oifname "lo" accept
+		counter drop comment "wdns-none-drop-all"
+	}
+}

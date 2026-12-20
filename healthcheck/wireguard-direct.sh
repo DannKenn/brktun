@@ -1,0 +1,20 @@
+#!/bin/sh
+# Direct data-plane probe for WireGuard transport: one bounded HTTP request
+# from this namespace (default route and the egress policy leave only wg0)
+# and an HTTP 2xx is required (--fail rejects 4xx/5xx).
+set -eu
+
+DIR="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)"
+. "${DIR}/curl-family.sh"
+
+probe_url=${WIREGUARD_PROBE_URL:-${WARP_TRACE_URL:-https://cloudflare.com/cdn-cgi/trace}}
+
+set +e
+curl_probe --fail --silent --show-error --max-time 5 --connect-timeout 3 \
+	--output /dev/null "${probe_url}"
+probe_rc=$?
+set -e
+if [ "${probe_rc}" -ne 0 ]; then
+	printf 'healthcheck: direct WireGuard probe failed (%s)\n' "${probe_url}" >&2
+	exit 1
+fi

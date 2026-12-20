@@ -1,0 +1,286 @@
+# brktun configuration template. Copy to `config.yaml` and adjust locally:
+#   cp config.yaml.example config.yaml
+# `config.yaml` is git-ignored and never committed; mount it read-only at
+# `/etc/wdns/config.yaml` in docker-compose.yml. Any environment variable
+# explicitly set on the container overrides the corresponding value here.
+
+logging:
+  # Startup baseline: debug, info, warn, error (default: info).
+  # Live flip without a restart (write one level word on the host):
+  #   echo debug > data/log-level     # raise; rm data/log-level to revert
+  level: info
+  # Include compact source locations (filename.go:line) in logs (default: true).
+  source: true
+  # Log when a configured service is disabled (default: false).
+  include_disabled: false
+  # Emit a startup configuration summary (default: true).
+  startup_summary: true
+  # Suppress repetitive successful steady-state events (default: true).
+  state_changes_only: true
+  # Optional per-component log thresholds: debug, info, warn, error.
+  # components:
+  #   warp: info
+  #   wireguard: info
+  #   gost: info
+  #   hev: info
+  #   kresd: info
+  #   dnsproxy: info
+
+readiness:
+  # Internal HTTP readiness server on :8081 (/livez, /readyz, /deepz).
+  # Not published to the host; consumed by Docker healthcheck.
+  enabled: true
+
+failover:
+  # Separate opt-in brktun-hfp SOCKS failover frontend; default is off.
+  # Uses a separate minimal config.yaml in its dedicated deployment.
+  enabled: false
+  # Only relevant when enabled; each enabled path requires its endpoint.
+  # primary_enabled: true
+  # standby_enabled: true
+  # Standalone HFP frontend deployment fields (hfp.config.yaml.example):
+  # listen: 0.0.0.0:11082
+  # primary: hot:1080
+  # standby: cold:1080
+  # primary_hfp_url: http://hot:8081/hfpz
+  # standby_hfp_url: http://cold:8081/hfpz
+  # hedge_attempt_reserve: 150ms
+  # lab_uncalibrated: false
+  # true: return to the hot/primary path as soon as it is healthy.
+  # false: no automatic return; standby serves until it becomes unhealthy.
+  preempt_primary: false
+  # Both paths enabled: a reviewed revision, peak_window and all four timings
+  # are required outside a lab. Timing lists are [min, initial, max, reserve].
+  # The lists below illustrate format, not approved deployment values.
+  # calibration_revision: ""
+  # time_zone: Europe/Istanbul
+  # peak_window: "18:00-23:00"
+  # quiet_primary_timing: [10ms, 25ms, 80ms, 150ms]
+  # quiet_standby_timing: [10ms, 25ms, 80ms, 150ms]
+  # peak_primary_timing: [10ms, 25ms, 80ms, 150ms]
+  # peak_standby_timing: [10ms, 25ms, 80ms, 150ms]
+  # Optional end-to-end SOCKS probe. Select two operator-verified independent
+  # HTTPS targets on different providers/ASNs returning small HTTP 200 responses.
+  # probe:
+  #   enabled: true
+  #   decision_enabled: false # Observe first; HFP still chooses the route.
+  #   interval: 15s
+  #   timeout: 2s
+  #   failure_threshold: 3
+  #   success_threshold: 4
+  #   targets: [https://probe-a.example.net/health, https://probe-b.example.org/health]
+
+warp:
+  # Transport selection. Mutually exclusive with wireguard.enabled:
+  #   warp.enabled: true,  wireguard.enabled: false -> WARP (default)
+  #   warp.enabled: false, wireguard.enabled: true  -> WireGuard-only egress via wg0
+  #   warp.enabled: false, wireguard.enabled: false -> safe-disabled (deny-all)
+  #   both true                                     -> rejected at startup
+  enabled: true
+  # WARP transport only. Omitted/empty defaults to tunnel_only (brktun owns DNS).
+  # Explicit tunnel_only or warp fails startup if the daemon rejects it, and is
+  # rejected when WARP is not the active transport.
+  # mode: tunnel_only
+  # Preferred WARP tunnel protocol (Consumer only): MASQUE (daemon default) or WireGuard.
+  # tunnel_protocol: ""
+  # WARP license key (Teams/Zero Trust). Empty = consumer mode. SECRET: never commit.
+  license_key: ""
+  # Attempt registration when MDM exists (default: false).
+  register_when_mdm_exists: false
+  # Recovery tick interval (default: 2s, allowed: 100ms..1h).
+  sleep: 2s
+  # Fast aggressive WARP recovery profile (default: false = 2s/4s grace, 2s->15s backoff, 10 attempts).
+  # Set true for ~1s/2s grace and 1s->5s immediate retry cadence on drops.
+  # aggressive_recovery: false
+  # Enable QLog (very verbose, default: false).
+  debug_qlog: false
+  # Demote repeating warp-svc upload_stats notice to Debug (default: false).
+  stats_log_disable: false
+  # Block warp-svc L4 stats upload endpoint (https://cloudflare-quic.com/cdn-cgi/l4-stats)
+  # via local DNS sinkhole (NXDOMAIN in stub and kresd, default: false).
+  l4_stats_block: false
+  # Force IPv4 for WAN/data-plane probes and GOST listener (default: false).
+  ipv6_disable: false
+  # Force IPv6 for WAN/data-plane probes and GOST listener (default: false).
+  # Cannot be combined with ipv6_disable.
+  ipv4_disable: false
+  # WireGuard bootstrap mode (WARP transport only): "", "ON", or "/run/wg/wg0.conf".
+  # Mount ./wg0.conf:/run/wg/wg0.conf:ro in docker-compose.yml when enabled.
+  wg_bootstrap_conf: ""
+  # How often to inspect wg0.conf for user swaps (default: 10m, allowed: 1m..7d).
+  wg_sync_interval: 10m
+
+wireguard:
+  # WireGuard-only transport (mutually exclusive with warp.enabled).
+  # Configure the tunnel directly below OR mount ./wg0.conf:/etc/wireguard/wg0.conf:ro.
+  enabled: false
+  # Pinned wg-quick style config path (used when inline fields below are omitted).
+  config: /etc/wireguard/wg0.conf
+  # Inline WireGuard tunnel configuration (replaces wg0.conf mount when set).
+  # Required when using inline config: private_key, address, public_key, endpoint.
+  # Optional (leave empty/unset to omit): mtu, listen_port, dns, ipv6, preshared_key, allowed_ips, persistent_keepalive.
+  # allowed_ips defaults to 0.0.0.0/0 (plus ::/0 when IPv6 is enabled); IPv6 is auto-detected from IPv6 addresses, routes, and endpoints.
+  # endpoint accepts host:port with a DNS hostname or unicast IP literal (IPv6 literals use [addr]:port).
+  # private_key: ""
+  # address: 172.99.0.2/32
+  # mtu: 1324
+  # listen_port: ""
+  # dns: ""
+  # ipv6: false
+  # public_key: ""
+  # preshared_key: ""
+  # allowed_ips: 0.0.0.0/0, ::/0
+  # endpoint: 162.159.192.1:2408
+  # persistent_keepalive: ""
+  # Data-plane HTTP(S) probe URL (default: https://cloudflare.com/cdn-cgi/trace).
+  probe_url: https://cloudflare.com/cdn-cgi/trace
+  # Recovery timing overrides:
+  handshake_timeout: 30s       # allowed: 5s..120s
+  backoff_max: 30s             # allowed: 5s..300s
+  probe_failure_threshold: 3   # allowed: 1..10
+  handshake_max_age: 3m        # allowed: 30s..10m (shared with healthcheck)
+
+kresd:
+  # DNS resolver selection. Mutually exclusive with dnsproxy.enabled:
+  #   kresd.enabled: false, dnsproxy.enabled: false -> stub-only (10.53.0.1:53 for GOST/probes; default)
+  #   kresd.enabled: true,  dnsproxy.enabled: false -> Knot Resolver (DNSSEC recursive) on port 53
+  #   kresd.enabled: false, dnsproxy.enabled: true  -> AdGuard dnsproxy (DoH/DoT/DoQ/UDP) on port 53
+  #   both true                                     -> rejected at startup
+  # Compose mounts ./knot/config.yaml at /etc/knot-resolver/config.yaml:ro by
+  # default (override the host source with KNOT_CONFIG_PATH); when enabled, the
+  # image-bundled fallback is used if no config is mounted.
+  enabled: false
+  # Worker stdout debug log (only "" or "/run/knot-resolver/kresd-debug.log").
+  worker_log_file: ""
+  # Supervisor death-evidence log (only "" or "/run/knot-resolver/supervisord.log").
+  supervisor_log_file: ""
+  # Non-loopback interface names kresd listens on, or ["all"] / ["*"] (default: ["eth0"]).
+  listen_interfaces:
+    - eth0
+
+dnsproxy:
+  # Enable embedded AdGuard dnsproxy on port 53 (default: false).
+  # Mutually exclusive with kresd.enabled. Compose mounts
+  # ./dnsproxy/config.yaml at /etc/dnsproxy/config.yaml:ro by default
+  # (override the host source with DNSPROXY_CONFIG_PATH); when enabled, the
+  # image-bundled fallback is used if no config is mounted.
+  enabled: false
+  # Non-loopback interface names dnsproxy listens on, or ["all"] / ["*"] (default: ["eth0"]).
+  listen_interfaces:
+    - eth0
+
+dns:
+  # Upstream DNS servers for the built-in stub resolver when both kresd and
+  # dnsproxy are disabled. Empty defaults to Cloudflare (1.1.1.1:53, 1.0.0.1:53).
+  # Accepts IP or IP:port entries, e.g. ["8.8.8.8", "8.8.4.4"].
+  upstreams: []
+
+dnssec:
+  # Enable ML-DSA-44 canary probe (default: true).
+  mldsa_enable: true
+  # Optional custom ML-DSA-44 probe domain name.
+  mldsa_probe_name: ""
+  # Classic validation canary query names (kresd only). Defaults ("" = built-in):
+  #   canary_positive_name: "."                   -> root NS RRset, must validate (AD)
+  #   canary_negative_name: "dnssec-failed.org."  -> broken by design, must SERVFAIL
+  # Hermetic / air-gapped deployments have no dnssec-failed.org: point the
+  # negative leg at a locally served, deliberately broken signed name (and the
+  # positive leg at a signed zone apex) or the canary stays unhealthy forever;
+  # the failing detail then reads "unresolvable:*" (name not served) instead of
+  # "open:*"/"closed:*" (validation broken).
+  # The negative name must be a name whose answer FAILS validation (SERVFAIL), the
+  # positive one a signed zone apex whose NS RRset validates. Both must be valid,
+  # distinct domain names; invalid values fail startup.
+  canary_positive_name: ""
+  canary_negative_name: ""
+  # Whether a latched-unhealthy canary also fails readiness (/readyz, /deepz and
+  # the image HEALTHCHECK): "report" (default; state shown on /status only) or
+  # "enforce" (requires kresd.enabled and readiness.enabled).
+  canary_readiness: report
+
+gost:
+  # Start the GOST proxy in WARP/WireGuard mode (default: true).
+  enabled: true
+  # GOST proxy listen args (default: "-L :1080").
+  args: "-L :1080"
+  # Upstream proxy URL consumed by healthcheck probes (default: socks5h://127.0.0.1:1080).
+  proxy_url: socks5h://127.0.0.1:1080
+  # Access-log verbosity: info, warn, off, or "" (default: Debug level).
+  access_log_level: ""
+  # Demote known noisy GOST stderr errors (0.0.0.0 sinkhole refused, client reset/broken pipe, DNS SERVFAIL) to Debug (default: false).
+  noise_log_disable: false
+
+hev:
+  # Independent SOCKS5 server for clients using Hev UDP-over-TCP (CMD 0x05).
+  # Bundled in the image at /usr/local/bin/hev-socks5-server; can run alongside GOST.
+  enabled: false
+  binary: /usr/local/bin/hev-socks5-server
+  # IP literal; TCP port is 1081. Defaults to loopback (no authentication).
+  # To publish in Compose, bind to 0.0.0.0 here and restrict host access.
+  listen_address: 127.0.0.1
+  # workers: 1
+  # port: 1081 # Reserved by transport policies; 1080 stays with GOST.
+  # listen_ipv6_only: false # Defaults to true for IPv6 literals; false enables dual-stack with '::'.
+  # udp_port: 0 # 0, a port, or 'a-b'; does not open standalone UDP ingress.
+  # udp_listen_address: '::1'
+  # udp_public_address_v4: ''
+  # udp_public_address_v6: ''
+  # bind_address: ''
+  # bind_address_v4: ''
+  # bind_address_v6: ''
+  # bind_interface: '' # Source binding must not interfere with the loopback probe.
+  # domain_address_type: unspec
+  # mark: 0 # Nonzero marks are reserved for transport policy.
+  # tcp_fastopen: false
+  # task_stack_size: 38192
+  # udp_recv_buffer_size: 524288
+  # udp_copy_buffer_nums: 10
+  # connect_timeout: 10000 # All timeouts below are in milliseconds.
+  # tcp_read_write_timeout: 300000
+  # udp_new_timeout: 10000
+  # udp_read_write_timeout: 60000
+  # limit_nofile: 65535
+  # log_file: stderr # stderr, stdout, or null; child logs stay under the gateway.
+  # log_level: warn
+  # Native auth and pid-file are not supported in supervised mode.
+
+local_network:
+  # Optional local network & DNS bypass (RFC1918, 100.64.0.0/10, fc00::/7 only).
+  # Empty lists preserve strict fail-closed tunnel-only egress.
+  cidrs: []
+  dns: []
+  domains: []
+  probe_name: ""
+  probe_url: ""
+
+routing:
+  # Optional upstream default gateway IP literal.
+  default_gateway: ""
+  # Optional extra static routes ("<CIDR> via <gateway>").
+  extra_routes: []
+
+resolv:
+  # Debounced inotify /etc/resolv.conf rewrite knobs.
+  debounce_ms: 750
+  max_wait_ms: 3000
+  flap_max: 5
+  flap_window_s: 60
+  flap_cooldown_s: 30
+  accepted_addrs:
+    - 127.0.0.2
+    - 127.0.2.2
+    - 127.0.2.3
+
+wan:
+  # Physical underlay reachability probe (IP literals only; DNS-independent).
+  # Bypassed (path reported as not_observable) when WARP firewall blocks eth*.
+  interval: 5s
+  timeout: 3s
+  round_timeout: 4s
+  success_quorum: 2
+  failure_threshold: 3
+  recovery_threshold: 2
+  targets:
+    - 1.1.1.1:443
+    - 8.8.8.8:443
+    - 9.9.9.9:443

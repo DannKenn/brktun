@@ -1,0 +1,26 @@
+# WireGuard-only + GOST overlay for docker-compose.yml.
+#
+# Provide ./wg0.conf (readable by the container `warp` user) before starting,
+# or remove the volume mount below if using inline wireguard.* fields in config.yaml.
+#
+# Build the matching variant image (or override BRKTUN_IMAGE=brktun:local):
+#   docker build -f Dockerfile \
+#     --build-arg IMAGE_VARIANT=wg-gost \
+#     --build-arg INCLUDE_WARP=false \
+#     --build-arg INCLUDE_GOST=true \
+#     --build-arg INCLUDE_HEV=false \
+#     -t brktun:wg-gost .
+#
+# Run:
+#   docker compose -f docker-compose.yml -f docker-compose.wg-gost.yml up -d
+
+services:
+  warp:
+    image: ${BRKTUN_IMAGE:-brktun:wg-gost}
+    environment:
+      WARP_ENABLED: "false"
+      WIREGUARD_ENABLED: "true"
+      GOST_ENABLED: "true"
+      HEV_ENABLED: "false"
+    volumes:
+      - ./wg0.conf:/etc/wireguard/wg0.conf:ro

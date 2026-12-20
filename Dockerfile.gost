@@ -1,0 +1,43 @@
+# syntax=docker/dockerfile:1.7
+
+FROM --platform=$BUILDPLATFORM golang:1.27.5-bookworm@sha256:d4287285014a0f2664e06158c254c19ac707abbdc2120e66cf6a5b6b6d29ed8f AS gost-build
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+
+ARG TARGETARCH
+ARG TARGETOS=linux
+ARG GOST_VERSION=3.3.3
+ARG GOST_SOURCE_URL=https://github.com/go-gost/gost/archive/refs/tags/v3.3.3.tar.gz
+ARG GOST_SOURCE_SHA256=2c79c7675894cfd5849d646f037dc82e4278cd43439e3e0b0160fdf112269564
+
+WORKDIR /src/gost
+COPY gost/v3/go.mod.pinned /src/gost/go.mod.pinned
+COPY gost/v3/go.sum.pinned /src/gost/go.sum.pinned
+
+ENV GOFLAGS=-mod=readonly
+ENV CGO_ENABLED=0
+ENV GOTOOLCHAIN=local
+
+RUN --mount=type=cache,id=wdns-gost-go-mod,target=/go/pkg/mod \
+    --mount=type=cache,id=wdns-gost-go-build,target=/root/.cache/go-build \
+    set -eux; \
+    curl --retry 5 --retry-all-errors --retry-delay 3 --max-time 180 -fsSL "${GOST_SOURCE_URL}" -o /tmp/gost.tar.gz; \
+    echo "${GOST_SOURCE_SHA256}  /tmp/gost.tar.gz" | sha256sum -c -; \
+    tar -xzf /tmp/gost.tar.gz --strip-components=1 -C /src/gost; \
+    rm -f /tmp/gost.tar.gz; \
+    cp /src/gost/go.mod.pinned /src/gost/go.mod; \
+    cp /src/gost/go.sum.pinned /src/gost/go.sum; \
+    for attempt in 1 2 3 4 5; do go mod download && break; [ "$attempt" -lt 5 ] || exit 1; sleep $((attempt * 3)); done; \
+    GOOS=${TARGETOS} GOARCH=${TARGETARCH:-amd64} go build \
+      -trimpath \
+      -buildvcs=false \
+      -ldflags="-s -w -buildid= -X main.version=${GOST_VERSION}" \
+      -o /out/gost \
+      ./cmd/gost
+
+FROM scratch
+ARG GOST_VERSION=3.3.3
+LABEL org.opencontainers.image.title="brktun-gost"
+LABEL org.opencontainers.image.gost-version="${GOST_VERSION}+go1.27.5"
+COPY --from=gost-build --chmod=0755 /out/gost /out/gost
+COPY licenses/gost/LICENSE /usr/share/doc/brktun/licenses/gost/LICENSE
+ENTRYPOINT ["/out/gost"]

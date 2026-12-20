@@ -1,0 +1,117 @@
+# Optional HFP (Hot/Cold Failover Proxy) stack for brktun.
+#
+# Runs two isolated brktun backend gateways (hot + cold) behind a separate
+# unprivileged SOCKS5 failover frontend (brk-hfp) listening on 127.0.0.1:11082.
+#
+# Prerequisites:
+#   1. Build the local images first (see README.md):
+#        docker build -f Dockerfile     -t brktun:local .
+#        docker build -f Dockerfile.hfp -t brktun-hfp:local .
+#   2. Create the frontend config from the example template:
+#        cp hfp.config.yaml.example hfp.config.yaml
+#   3. Start the stack:
+#        docker compose -f docker-compose.hfp.yml up -d
+#
+# Optional environment overrides:
+#   BRKTUN_IMAGE      Backend gateway image   (default: brktun:local)
+#   BRKTUN_HFP_IMAGE  HFP frontend image      (default: brktun-hfp:local)
+#   LISTEN_BIND       Host bind address       (default: 127.0.0.1)
+#   LISTEN_PORT       Host SOCKS5 TCP port    (default: 11082)
+#
+# For a WireGuard + Hev backend stack, combine with the overlay:
+#   docker compose -f docker-compose.hfp.yml -f docker-compose.hfp.wg-hev.yml up -d
+
+x-brktun-backend: &brktun_backend
+  image: ${BRKTUN_IMAGE:-brktun:local}
+  pull_policy: never
+  restart: unless-stopped
+  stop_grace_period: 45s
+  devices:
+    - /dev/net/tun:/dev/net/tun
+  device_cgroup_rules:
+    - "c 10:200 rwm"
+  cap_add:
+    - MKNOD
+    - AUDIT_WRITE
+    - NET_ADMIN
+  sysctls:
+    net.ipv6.conf.all.disable_ipv6: "0"
+    net.ipv4.conf.all.src_valid_mark: "1"
+  environment:
+    # Internal readiness + HFP observation endpoint (:8081/hfpz); not published to host.
+    READINESS_ENABLED: "true"
+    HFP_ENABLED: "true"
+    GOST_ARGS: "-L socks5://:1080"
+  healthcheck:
+    test: ["CMD-SHELL", "curl --noproxy '*' --fail --silent http://127.0.0.1:8081/readyz >/dev/null"]
+    interval: 5s
+    timeout: 5s
+    start_period: 60s
+    retries: 2
+
+services:
+  # Primary backend gateway
+  hot:
+    <<: *brktun_backend
+    volumes:
+      - hot_data:/var/lib/cloudflare-warp
+      # Optional: mount a backend config.yaml to customize WARP/logging/resolver settings.
+      # - ./config.yaml:/etc/wdns/config.yaml:ro
+    networks:
+      hot_net: {}
+      wan_hot:
+        gw_priority: 1
+
+  # Standby backend gateway
+  cold:
+    <<: *brktun_backend
+    volumes:
+      - cold_data:/var/lib/cloudflare-warp
+      # Optional: mount a backend config.yaml to customize WARP/logging/resolver settings.
+      # - ./config.yaml:/etc/wdns/config.yaml:ro
+    networks:
+      cold_net: {}
+      wan_cold:
+        gw_priority: 1
+
+  # Unprivileged SOCKS5 failover frontend (routes new TCP CONNECT requests to hot or cold)
+  brk-hfp:
+    image: ${BRKTUN_HFP_IMAGE:-brktun-hfp:local}
+    pull_policy: never
+    restart: unless-stopped
+    user: "65532:65532"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      hot:
+        condition: service_started
+      cold:
+        condition: service_started
+    ports:
+      # Bound to loopback by default; override LISTEN_BIND only on a trusted interface.
+      - "${LISTEN_BIND:-127.0.0.1}:${LISTEN_PORT:-11082}:11082/tcp"
+    command: ["-config", "/etc/hfp/config.yaml"]
+    volumes:
+      - ./hfp.config.yaml:/etc/hfp/config.yaml:ro
+    networks:
+      - frontend
+      - hot_net
+      - cold_net
+
+networks:
+  frontend: {}
+  # Internal backend-to-frontend links (no direct WAN route)
+  hot_net:
+    internal: true
+  cold_net:
+    internal: true
+  # Separate WAN egress networks for each backend
+  wan_hot: {}
+  wan_cold: {}
+
+volumes:
+  hot_data: {}
+  cold_data: {}

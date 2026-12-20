@@ -1,0 +1,40 @@
+# syntax=docker/dockerfile:1.7
+
+ARG KNOT_IMAGE_DIGEST=sha256:5d7deac5c7c718ffce3cac6ac407dcea3a5f3d146f41a36cbfe467cc3ac249b0
+
+FROM --platform=$BUILDPLATFORM cznic/knot-resolver@${KNOT_IMAGE_DIGEST} AS warp-fetch
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+
+ARG TARGETARCH
+ARG WARP_VERSION=2026.9.3927.0
+ARG WARP_SHA256_AMD64=2e66954f1247c62227b331ab65651a6165bc5ac596ed23ce003a9199d298d0cd
+ARG WARP_SHA256_ARM64=60a9585cc40e098cb1d834128c4637be609ef56073047fd21a4709b790531b29
+
+# hadolint ignore=DL3015
+RUN set -eux; \
+    export DEBIAN_FRONTEND=noninteractive; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends \
+      curl=8.14.1-2+deb13u7; \
+    if [ "${TARGETARCH:-amd64}" = "arm64" ]; then \
+      warp_sha256="${WARP_SHA256_ARM64}"; \
+    elif [ "${TARGETARCH:-amd64}" = "amd64" ]; then \
+      warp_sha256="${WARP_SHA256_AMD64}"; \
+    else \
+      echo "unsupported target arch: ${TARGETARCH}" >&2; exit 1; \
+    fi; \
+    install -d -m 0755 /out; \
+    curl --retry 5 --retry-all-errors --retry-delay 3 --max-time 180 -fsSL \
+      "https://pkg.cloudflareclient.com/pool/trixie/main/c/cloudflare-warp/cloudflare-warp_${WARP_VERSION}_${TARGETARCH:-amd64}.deb" \
+      -o /out/warp.deb; \
+    echo "${warp_sha256}  /out/warp.deb" | sha256sum -c -; \
+    rm -rf /var/lib/apt/lists/*
+
+FROM scratch
+ARG WARP_VERSION=2026.9.3927.0
+LABEL org.opencontainers.image.title="wdns-warp"
+LABEL org.opencontainers.image.authors="Berkian"
+LABEL org.opencontainers.image.warp-version="${WARP_VERSION}"
+COPY --from=warp-fetch --chmod=0644 /out/warp.deb /out/warp.deb
+COPY licenses/cloudflare-warp/NOTICE.md /usr/share/doc/brktun/licenses/cloudflare-warp/NOTICE.md
+ENTRYPOINT ["/out/warp.deb"]

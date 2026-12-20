@@ -1,0 +1,24 @@
+# WARP + Hev SOCKS5 overlay for docker-compose.yml.
+#
+# Build the matching variant image (or override BRKTUN_IMAGE=brktun:local):
+#   docker build -f Dockerfile \
+#     --build-arg IMAGE_VARIANT=warp-hev \
+#     --build-arg INCLUDE_WARP=true \
+#     --build-arg INCLUDE_GOST=false \
+#     --build-arg INCLUDE_HEV=true \
+#     -t brktun:warp-hev .
+#
+# Run:
+#   docker compose -f docker-compose.yml -f docker-compose.warp-hev.yml up -d
+
+services:
+  warp:
+    image: ${BRKTUN_IMAGE:-brktun:warp-hev}
+    ports:
+      - "${LISTEN_BIND:-127.0.0.1}:1081:1081"
+    environment:
+      WARP_ENABLED: "true"
+      WIREGUARD_ENABLED: "false"
+      GOST_ENABLED: "false"
+      HEV_ENABLED: "true"
+      HEV_LISTEN_ADDRESS: "0.0.0.0"

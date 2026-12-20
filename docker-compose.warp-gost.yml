@@ -1,0 +1,21 @@
+# WARP + GOST overlay for docker-compose.yml.
+#
+# Build the matching variant image (or override BRKTUN_IMAGE=brktun:local):
+#   docker build -f Dockerfile \
+#     --build-arg IMAGE_VARIANT=warp-gost \
+#     --build-arg INCLUDE_WARP=true \
+#     --build-arg INCLUDE_GOST=true \
+#     --build-arg INCLUDE_HEV=false \
+#     -t brktun:warp-gost .
+#
+# Run:
+#   docker compose -f docker-compose.yml -f docker-compose.warp-gost.yml up -d
+
+services:
+  warp:
+    image: ${BRKTUN_IMAGE:-brktun:warp-gost}
+    environment:
+      WARP_ENABLED: "true"
+      WIREGUARD_ENABLED: "false"
+      GOST_ENABLED: "true"
+      HEV_ENABLED: "false"

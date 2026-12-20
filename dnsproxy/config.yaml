@@ -1,0 +1,28 @@
+# Embedded AdGuard dnsproxy configuration (mounted read-only at
+# /etc/dnsproxy/config.yaml, with an image-bundled copy under
+# /usr/share/brktun/defaults/dnsproxy/config.yaml as runtime fallback).
+# Active only when dnsproxy.enabled: true (and kresd.enabled: false) in
+# config.yaml.
+#
+# Wildcard 0.0.0.0 below is automatically adapted at startup by warp-gateway
+# to 127.0.0.1 + the concrete IP(s) of dnsproxy.listen_interfaces (default eth0)
+# so it never collides with the internal bootstrap stub on 10.53.0.1:53.
+listen-addrs:
+  - "0.0.0.0"
+listen-ports:
+  - 53
+
+# Encrypted Cloudflare DoH over IP literals: routes cleanly through the active
+# tunnel (WARP or WireGuard), requires no bootstrap DNS, and works even when
+# upstream tunnels intercept or block port 53. Replace with any DoH/DoT/DoQ/UDP
+# upstreams you prefer.
+upstream:
+  - "https://1.1.1.1/dns-query"
+  - "https://1.0.0.1/dns-query"
+
+cache: true
+cache-size: 4194304
+cache-optimistic: true
+hosts-file-enabled: false
+dnssec: true
+timeout: "4s"

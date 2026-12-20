@@ -1,0 +1,39 @@
+# brktun-hfp frontend configuration template, separate from brktun config.yaml.
+# Copy to `hfp.config.yaml` and adjust locally:
+#   cp hfp.config.yaml.example hfp.config.yaml
+# `hfp.config.yaml` is git-ignored. docker-compose.hfp.yml mounts it
+# read-only at /etc/hfp/config.yaml.
+#
+# Laboratory defaults are enabled below. For production, set
+# lab_uncalibrated: false and provide a reviewed calibration revision,
+# peak_window, and all four timing lists.
+
+failover:
+  enabled: true
+  primary_enabled: true
+  standby_enabled: true
+  preempt_primary: false
+  listen: 0.0.0.0:11082
+  primary: hot:1080
+  standby: cold:1080
+  primary_hfp_url: http://hot:8081/hfpz
+  standby_hfp_url: http://cold:8081/hfpz
+  hedge_attempt_reserve: 150ms
+  lab_uncalibrated: true
+  # Reviewed dual-path calibration (required when lab_uncalibrated is false).
+  # calibration_revision: ""
+  # time_zone: Europe/Istanbul
+  # peak_window: "18:00-23:00"
+  # quiet_primary_timing: [10ms, 25ms, 80ms, 150ms]
+  # quiet_standby_timing: [10ms, 25ms, 80ms, 150ms]
+  # peak_primary_timing: [10ms, 25ms, 80ms, 150ms]
+  # peak_standby_timing: [10ms, 25ms, 80ms, 150ms]
+  # Optional end-to-end SOCKS probe.
+  # probe:
+  #   enabled: true
+  #   decision_enabled: false
+  #   interval: 15s
+  #   timeout: 2s
+  #   failure_threshold: 3
+  #   success_threshold: 4
+  #   targets: [https://probe-a.example.net/health, https://probe-b.example.org/health]

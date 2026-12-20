@@ -1,0 +1,117 @@
+#!/usr/sbin/nft -f
+#
+# wdns-owned fail-closed egress policy: the STEADY-STATE table.
+#
+# LOAD ORDER (no pre-policy window): the controller applies
+# nft/bootstrap.nft as its FIRST startup step, before D-Bus / warp-svc /
+# GOST / Kresd exist. THIS strict table replaces that bootstrap scope at
+# TRANSITION (after Kresd proves recursion). System DNS moves to Kresd;
+# the retained WARP bootstrap address relays only to loopback Kresd.
+# The public bootstrap upstream exception ends at the strict table load.
+#
+# This table is independent
+# of, and does not rely on, Cloudflare WARP's own "cloudflare-warp" nftables
+# table: it is loaded by the wdns controller itself and is not touched by
+# warp-svc, so it keeps enforcing even if the WARP-managed table is altered,
+# reloaded, or torn down during a disconnect/reconnect cycle.
+#
+# Effect: once loaded, any socket owned by the "warp" UID doing its own
+# outbound (ephemeral-source-port) resolution work -- kresd's recursive
+# upstream queries and GOST's own outbound leg -- may only send traffic
+# over loopback or CloudflareWARP (no RFC1918 carve-out unless explicitly
+# declared by the operator via WDNS_LOCAL_CIDRS / WDNS_LOCAL_DNS). Other
+# direct egress is dropped except
+# the explicitly scoped two-target TCP/443 underlay WAN probe.
+#
+# kresd (:5353) and GOST (:1080) answering their own listening sockets is a
+# separate, narrowly-scoped exception: a reply carries the service's fixed
+# source port regardless of interface, because the peer is whoever reached
+# the published port (host-side client over eth0), not an upstream the
+# service chose to contact. That traffic is not egress leakage; it is the
+# published service responding to the request it was asked to answer.
+#
+# Port-53 containment below is deliberately UID-independent. The skuid rules
+# above only constrain the "warp" account, but packet-level evidence showed
+# root-owned warp-svc issuing direct DNS to the LAN resolver (cloudflare.com
+# / time.cloudflare.com A+AAAA toward 192.168.1.5) during a WARP outage, which
+# a UID-scoped policy with default-accept can never contain. DNS may therefore
+# leave this host only via loopback (Docker embedded DNS at 127.0.0.11, which
+# the daemon forwards from the host netns) or via the CloudflareWARP tunnel
+# interface (kresd recursion while WARP is up). Any other port-53 egress --
+# any UID, any destination -- is dropped. This does not block warp-svc
+# bootstrap or reconnect: reconnect was verified working with this containment
+# active (resolution falls back to 127.0.0.11), and tunnel handshake traffic
+# is UDP/443, not port 53.
+# Atomic replacement: create-if-missing plus flush-first makes the single
+# nft transaction all-or-nothing (a failed load keeps the old table, so no
+# separate delete step exists anywhere in this path).
+add table inet wdns_egress
+flush table inet wdns_egress
+table inet wdns_egress {
+	chain nat_output {
+		type nat hook output priority -100; policy accept;
+		meta nfproto ipv4 udp dport 123 redirect to :1123
+	}
+	chain input {
+		# Default-deny ingress (soak finding: every unsolicited underlay
+		# frame, e.g. the docker host's NetBIOS UDP 137/138 broadcasts, used
+		# to be accepted, and a stray TCP SYN was answered with an RST that
+		# egress let out). Admitted: loopback, replies/ICMP errors of flows
+		# we started (WARP tunnel + MASQUE replies, probes, stub upstream),
+		# the published services (kresd :53, GOST :1080, readiness :8081 for
+		# the dnsproxy consumer) and on-link IPv6 neighbour discovery. All
+		# else is dropped silently (no reject: no ICMP/RST reply) and
+		# counted, never logged per packet. ARP is not filtered by inet.
+		type filter hook input priority -10; policy drop;
+		iifname "lo" accept
+		ct state established,related accept
+		udp dport 53 accept
+		tcp dport 53 accept
+		tcp dport 1080 accept
+		tcp dport 1081 accept
+		tcp dport 8081 accept
+		ip6 nexthdr icmpv6 icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert } ip6 hoplimit 255 accept
+		counter drop comment "wdns-input-drop-unsolicited"
+	}
+	chain output {
+		type filter hook output priority 0; policy accept;
+		# Post-bootstrap ban (TRANSITION): no recursive dependency on
+		# Cloudflare Public DNS. Kresd recurses iteratively to authoritative
+		# servers, which are never these two VIPs (recursive-only anycast);
+		# after handoff the bootstrap endpoint relays to loopback Kresd.
+		# First-match wins: even tunnel egress cannot reach these VIPs on
+		# port 53. Bootstrap (nft/bootstrap.nft) keeps the stub's initial leg.
+		udp dport 53 ip daddr { 1.1.1.1, 1.0.0.1 } drop
+		tcp dport 53 ip daddr { 1.1.1.1, 1.0.0.1 } drop
+		skuid "warp" oifname "lo" accept
+		skuid "warp" oifname "CloudflareWARP" accept
+		# NOTE: root fast-refusal was tested and REJECTED as a design:
+		# cold boot with root off-tunnel DNS refused (instead of
+		# dropped) wedges warp-svc in "Daemon Startup" identically --
+		# the portal check needs successful answers, of which there is
+		# no supported disable knob. Root DNS therefore stays open
+		# ONLY in the time-bounded bootstrap scope (nft/bootstrap.nft);
+		# here, in steady state, the silent-drop path below applies to
+		# every UID (outage-era root chatter included).
+		udp dport 53 oifname != { "lo", "CloudflareWARP" } drop
+		tcp dport 53 oifname != { "lo", "CloudflareWARP" } drop
+		# NTP (UDP/123) is warp-svc daemon-start chatter
+		# (time.cloudflare.com), never data-plane: reconnect and cold
+		# boot were both verified working with non-loopback NTP
+		# dropped, so it is denied permanently outside loopback.
+		udp dport 123 oifname != "lo" drop
+		skuid "warp" udp sport 53 accept
+		skuid "warp" tcp sport 53 accept
+		skuid "warp" tcp sport 1080 accept
+		# Hev only needs underlay access for replies to inbound SOCKS5 clients.
+		skuid "warp" tcp sport 1081 ct direction reply ct state established accept
+		# Only replies to inbound readiness connections may leave directly.
+		skuid "warp" tcp sport 8081 ct direction reply ct state established accept
+		# NET-03 physical WAN probe exception: TCP/443 only to the three literal
+		# multi-AS WAN probe targets over non-tunnel interfaces (bound via
+		# SO_BINDTODEVICE). Port-53 drops precede this rule; all other
+		# destinations/ports hit the terminal skuid "warp" drop below.
+		skuid "warp" oifname != { "lo", "CloudflareWARP" } ip daddr { 1.1.1.1, 8.8.8.8, 9.9.9.9 } tcp dport 443 accept comment "wdns-wan-probe"
+		skuid "warp" drop
+	}
+}

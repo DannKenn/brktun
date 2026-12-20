@@ -1,0 +1,86 @@
+#!/usr/sbin/nft -f
+#
+# This file is loaded ONLY when WG_BOOTSTRAP_CONF is set. Do not load in non-WG deployments — nft/egress.nft is used instead.
+#
+# wdns-owned fail-closed egress policy: the STEADY-STATE table (ephemeral
+# DNS-crutch design). Loaded at TRANSITION once warp is connected (wg0 is
+# torn down right after; see the controller lifecycle).
+#
+# Proven live (B1/B2): warp data goes DIRECT, wg0 is already gone here, and
+# warp stays Connected. So this scope ALLOWS the MASQUE port set direct and
+# contains ONLY DNS (plus NTP) plus service-UID egress. DNS may leave only
+# via loopback or the CloudflareWARP tunnel interface; the peer-handshake
+# exception stays so the NEXT re-lift (warp drop → wg0 up) can handshake.
+# No interface name is hardcoded ($UNDERLAY_DEV, see bootstrap-wg.nft).
+#
+# This table is independent of, and does not rely on, Cloudflare WARP's own
+# "cloudflare-warp" nftables table: it is loaded by the wdns controller
+# itself and is not touched by warp-svc, so it keeps enforcing even if the
+# WARP-managed table is altered, reloaded, or torn down during a
+# disconnect/reconnect cycle.
+#
+# Atomic replacement: create-if-missing plus flush-first makes the single
+# nft transaction all-or-nothing (a failed load keeps the old table, so no
+# separate delete step exists anywhere in this path).
+include "/run/wg/wg-peer.nft"
+
+add table inet wdns_egress
+flush table inet wdns_egress
+table inet wdns_egress {
+	chain input {
+		# Default-deny ingress, see nft/egress.nft. Additionally admitted
+		# here: the WireGuard peer's own unsolicited datagrams on the
+		# resolved underlay device (handshake/keepalive/data after conntrack
+		# forgot the flow); everything else unsolicited is dropped silently
+		# and counted.
+		type filter hook input priority -10; policy drop;
+		iifname "lo" accept
+		ct state established,related accept
+		iifname $UNDERLAY_DEV ip saddr $WG_PEER_IP udp sport $WG_PEER_PORT accept
+		udp dport 53 accept
+		tcp dport 53 accept
+		tcp dport 1080 accept
+		tcp dport 1081 accept
+		tcp dport 8081 accept
+		ip6 nexthdr icmpv6 icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert } ip6 hoplimit 255 accept
+		counter drop comment "wdns-input-drop-unsolicited"
+	}
+	chain output {
+		type filter hook output priority 0; policy accept;
+		oifname "lo" accept
+		# WG re-lift exception (steady state included): the ONLY permitted
+		# underlay traffic is WireGuard's own transport — marked packets
+		# on the resolved underlay interface to the peer endpoint. Needed
+		# the moment warp drops and wg0 comes back; unmarked traffic to
+		# the same IP/port is still dropped.
+		ip daddr $WG_PEER_IP udp dport $WG_PEER_PORT oifname $UNDERLAY_DEV meta mark 1001 accept
+		# Warp data DIRECT (observed MASQUE ports, TCP+UDP). Port-scoped:
+		# edge VIPs are anycast and shift.
+		tcp dport { 443, 4500, 8095, 8443 } accept
+		udp dport { 443, 4500, 8095, 8443 } accept
+		# Post-bootstrap ban: no recursive dependency on Cloudflare Public
+		# DNS (checker-enforced below: drop, never accept, for both VIPs).
+		udp dport 53 ip daddr { 1.1.1.1, 1.0.0.1 } drop
+		tcp dport 53 ip daddr { 1.1.1.1, 1.0.0.1 } drop
+		skuid "warp" oifname "lo" accept
+		skuid "warp" oifname "CloudflareWARP" accept
+		# DNS containment (UID-independent, B2-A packet proof): DNS leaves
+		# only via loopback or the CloudflareWARP tunnel. Any other
+		# port-53 egress — any UID, any destination — is dropped.
+		udp dport 53 oifname != { "lo", "CloudflareWARP" } drop
+		tcp dport 53 oifname != { "lo", "CloudflareWARP" } drop
+		# NTP (UDP/123) denied permanently outside loopback (verified
+		# working on cold boot and reconnect with the drop active).
+		udp dport 123 oifname != "lo" drop
+		skuid "warp" udp sport 53 accept
+		skuid "warp" tcp sport 53 accept
+		skuid "warp" tcp sport 1080 accept
+		skuid "warp" tcp sport 1081 ct direction reply ct state established accept
+		# Only replies to inbound readiness connections may leave directly.
+		skuid "warp" tcp sport 8081 ct direction reply ct state established accept
+		# Captive-portal HTTP checks (warp-svc, root) also run in steady
+		# state on reconnects: same direct-port-80 allowance as bootstrap.
+		skuid "root" tcp dport 80 accept
+		skuid "warp" drop
+	}
+}

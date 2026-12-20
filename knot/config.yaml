@@ -1,0 +1,26 @@
+network:
+  do-ipv6: true
+  listen:
+    # Ruled direction: serve every interface (external requests in and
+    # answers out are the only success criterion; sandbox-internal reports
+    # don't count). The wildcard 0.0.0.0 is NOT usable here: it collides
+    # with the stub's specific-IP :53 (proven: bind EADDRINUSE, kresd
+    # rejects config, controller aborts). So loopback plus the default-
+    # route device NAME, resolved at runtime by adaptKresdConfigInterfaces
+    # (never a literal LAN IP — names vary by host). Loopback keeps the
+    # in-container probes; the device entry serves the published port and
+    # bridge peers. nft admits DNS ingress on both scopes.
+    - interface: "127.0.0.1"
+      port: 53
+      kind: dns
+    - interface: "eth0"
+      port: 53
+      kind: dns
+
+cache:
+  size-max: 128M
+
+workers: 1
+
+logging:
+  level: info

@@ -1,0 +1,85 @@
+# Standalone brktun gateway stack.
+#
+# Prerequisites:
+#   1. Build the local component images and main image first (see README.md):
+#        docker build -f Dockerfile -t brktun:local .
+#   2. Create your local configuration from the template:
+#        cp config.yaml.example config.yaml
+#   3. Validate and start:
+#        docker compose -f docker-compose.yml run --rm --no-deps warp config validate
+#        docker compose -f docker-compose.yml up -d
+#
+# Optional environment overrides:
+#   BRKTUN_IMAGE  Gateway image to run  (default: brktun:local)
+#   LISTEN_BIND   Host bind address     (default: 127.0.0.1)
+
+services:
+  warp:
+    image: ${BRKTUN_IMAGE:-brktun:local}
+    pull_policy: never
+    container_name: brktun
+    restart: unless-stopped
+    # Shutdown contract: worst-case controller cleanup is ~30s across all
+    # supervised children, so stop_grace_period must exceed it. Healthy stops
+    # still exit in under a second.
+    stop_grace_period: 45s
+    device_cgroup_rules:
+      - "c 10:200 rwm"
+    devices:
+      - "/dev/net/tun:/dev/net/tun"
+    ports:
+      # Bound to loopback by default (no SOCKS auth). Set LISTEN_BIND to a
+      # trusted interface IP only if LAN clients need direct access.
+      - "${LISTEN_BIND:-127.0.0.1}:1080:1080"
+      # Optional Hev SOCKS5 server (enable hev.enabled + listen_address: 0.0.0.0 in config.yaml):
+      # - "${LISTEN_BIND:-127.0.0.1}:1081:1081"
+      # Optional DNS (requires kresd.enabled: true or dnsproxy.enabled: true in config.yaml):
+      - "${LISTEN_BIND:-127.0.0.1}:5335:53/udp"
+      - "${LISTEN_BIND:-127.0.0.1}:5335:53/tcp"
+    # Configuration lives in ./config.yaml (see config.yaml.example), mounted
+    # read-only at /etc/wdns/config.yaml. Explicitly set environment variables
+    # override values from config.yaml.
+    #
+    # Transport selection in config.yaml (mutually exclusive):
+    #   warp.enabled: true,  wireguard.enabled: false -> WARP (default)
+    #   warp.enabled: false, wireguard.enabled: true  -> WireGuard-only via wg0
+    #   warp.enabled: false, wireguard.enabled: false -> safe-disabled (deny-all)
+    #
+    # DNS resolver selection in config.yaml (mutually exclusive, both default false):
+    #   kresd.enabled: false, dnsproxy.enabled: false -> internal stub only (10.53.0.1:53)
+    #   kresd.enabled: true,  dnsproxy.enabled: false -> Knot Resolver (DNSSEC recursive)
+    #   kresd.enabled: false, dnsproxy.enabled: true  -> AdGuard dnsproxy (DoH/DoT/DoQ/UDP)
+    environment:
+      # Internal readiness endpoint on :8081 (not published to the host).
+      READINESS_ENABLED: "true"
+    cap_add:
+      - MKNOD
+      - AUDIT_WRITE
+      - NET_ADMIN
+      - SYS_TIME
+    sysctls:
+      net.ipv6.conf.all.disable_ipv6: "0"
+      net.ipv4.conf.all.src_valid_mark: "1"
+    healthcheck:
+      test: ["CMD-SHELL", "curl --noproxy '*' --fail --silent http://127.0.0.1:8081/readyz >/dev/null"]
+      interval: 5s
+      timeout: 5s
+      start_period: 60s
+      retries: 2
+    volumes:
+      # Persistent WARP registration and runtime state (used in WARP mode).
+      - ./data:/var/lib/cloudflare-warp
+      # Main gateway configuration (required).
+      - ./config.yaml:/etc/wdns/config.yaml:ro
+      # Optional resolver config overrides: the image already bundles defaults
+      # at /usr/share/brktun/defaults/{knot,dnsproxy}/config.yaml and falls back
+      # to them automatically. Uncomment only if you want to customize one:
+      # - "${KNOT_CONFIG_PATH:-./knot/config.yaml}:/etc/knot-resolver/config.yaml:ro"
+      # - "${DNSPROXY_CONFIG_PATH:-./dnsproxy/config.yaml}:/etc/dnsproxy/config.yaml:ro"
+      # Optional WireGuard-only config file (alternative to inline wireguard.*
+      # fields in config.yaml). Must be readable by the container `warp` user;
+      # single [Peer], DNS hostname or unicast IP-literal Endpoint, no hook or
+      # routing directives (PreUp/PostUp/PreDown/PostDown/Table/FwMark/SaveConfig):
+      # - ./wg0.conf:/etc/wireguard/wg0.conf:ro
+      # Optional WARP WireGuard bootstrap config (when warp.wg_bootstrap_conf is set):
+      # - ./wg0.conf:/run/wg/wg0.conf:ro

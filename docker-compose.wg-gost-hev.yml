@@ -1,0 +1,36 @@
+# WireGuard-only + switchable GOST/Hev overlay for docker-compose.yml.
+#
+# The wg-gost-hev variant bundles both GOST and Hev and requires exactly one
+# proxy to be enabled at runtime (Hev is selected by default; set
+# GOST_ENABLED=true HEV_ENABLED=false to switch to GOST).
+#
+# Provide ./wg0.conf (readable by the container `warp` user) before starting,
+# or remove the volume mount below if using inline wireguard.* fields in config.yaml.
+#
+# Build the matching variant image (or override BRKTUN_IMAGE=brktun:local):
+#   docker build -f Dockerfile \
+#     --build-arg IMAGE_VARIANT=wg-gost-hev \
+#     --build-arg INCLUDE_WARP=false \
+#     --build-arg INCLUDE_GOST=true \
+#     --build-arg INCLUDE_HEV=true \
+#     -t brktun:wg-gost-hev .
+#
+# Run (Hev default on :1081):
+#   docker compose -f docker-compose.yml -f docker-compose.wg-gost-hev.yml up -d
+# Run (GOST on :1080):
+#   GOST_ENABLED=true HEV_ENABLED=false \
+#     docker compose -f docker-compose.yml -f docker-compose.wg-gost-hev.yml up -d
+
+services:
+  warp:
+    image: ${BRKTUN_IMAGE:-brktun:wg-gost-hev}
+    ports:
+      - "${LISTEN_BIND:-127.0.0.1}:1081:1081"
+    environment:
+      WARP_ENABLED: "false"
+      WIREGUARD_ENABLED: "true"
+      GOST_ENABLED: "${GOST_ENABLED:-false}"
+      HEV_ENABLED: "${HEV_ENABLED:-true}"
+      HEV_LISTEN_ADDRESS: "0.0.0.0"
+    volumes:
+      - ./wg0.conf:/etc/wireguard/wg0.conf:ro

@@ -1,0 +1,17 @@
+# Persistent WARP state and runtime data
+data/
+
+# Local configuration (may hold warp.license_key or WireGuard keys) -- never commit
+/config.yaml
+/hfp.config.yaml
+.env
+
+# WireGuard configs (hold private keys) -- never commit
+wg0.conf
+wg1.conf
+hot-wg0.conf
+cold-wg0.conf
+
+# Python bytecode cache
+__pycache__/
+*.pyc
