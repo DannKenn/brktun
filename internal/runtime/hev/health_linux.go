@@ -56,28 +56,35 @@ func (s *Service) monitorWith(ctx context.Context, cfg config.HevConfig, done <-
 		case <-ctx.Done():
 			return fmt.Errorf("monitor Hev health: %w", ctx.Err())
 		case <-ticker.C:
-			err := probe(ctx, address)
-			if err == nil {
-				failures = 0
-				if !s.ready.Swap(true) {
-					logging.Emit(ctx, logger, slog.LevelInfo, logging.Record{Action: logging.EventHevReady, Outcome: logging.OutcomeSuccess})
-				}
-				continue
-			}
-			if ctx.Err() != nil || errors.Is(err, context.Canceled) {
-				return fmt.Errorf("monitor Hev health: %w", ctx.Err())
-			}
-			if s.ready.Swap(false) {
-				logging.Emit(ctx, logger, slog.LevelWarn, logging.Record{
-					Action: logging.EventHevProbeFailed, Outcome: logging.OutcomeFailure, Err: err, ErrorCode: "E_HEV_PROBE",
-				})
-			}
-			failures++
-			if failures == probeFailureLimit {
-				return fmt.Errorf("%w: %w", errProbeHealth, err)
+			var doneErr error
+			failures, doneErr = s.handleProbeResult(ctx, logger, failures, probe(ctx, address))
+			if doneErr != nil {
+				return doneErr
 			}
 		}
 	}
+}
+
+func (s *Service) handleProbeResult(ctx context.Context, logger *slog.Logger, failures int, err error) (int, error) {
+	if err == nil {
+		if !s.ready.Swap(true) {
+			logging.Emit(ctx, logger, slog.LevelInfo, logging.Record{Action: logging.EventHevReady, Outcome: logging.OutcomeSuccess})
+		}
+		return 0, nil
+	}
+	if ctx.Err() != nil {
+		return failures, fmt.Errorf("monitor Hev health: %w", ctx.Err())
+	}
+	if s.ready.Swap(false) {
+		logging.Emit(ctx, logger, slog.LevelWarn, logging.Record{
+			Action: logging.EventHevProbeFailed, Outcome: logging.OutcomeFailure, Err: err, ErrorCode: "E_HEV_PROBE",
+		})
+	}
+	failures++
+	if failures == probeFailureLimit {
+		return failures, fmt.Errorf("%w: %w", errProbeHealth, err)
+	}
+	return failures, nil
 }
 
 func probeAddress(listen netip.AddrPort) netip.AddrPort {

@@ -471,9 +471,7 @@ func (s *childOutputStream) emit(ctx context.Context, frame []byte, terminated, 
 			return
 		}
 	}
-	if s.repeats > 0 {
-		s.flushRepeats(ctx)
-	}
+	s.flushRepeats(ctx)
 	s.lastSig, s.lastAt, s.lastLevel = sig, now, level
 	logging.Emit(ctx, s.logger, level, logging.Record{
 		Component:  normComp,
