@@ -326,13 +326,50 @@ func buildLocalNetNftRules(hasV4, hasV6 bool) []string {
 	return rules
 }
 
+func isInjectedLocalNftSetHeader(trimmed string) bool {
+	switch trimmed {
+	case "set wdns_local_dns {", "set wdns_local_dns6 {", "set wdns_local_nets {", "set wdns_local_nets6 {":
+		return true
+	default:
+		return false
+	}
+}
+
+func isInjectedLocalNftRule(trimmed string) bool {
+	return strings.Contains(trimmed, "@wdns_local_dns") || strings.Contains(trimmed, "@wdns_local_nets")
+}
+
+func stripLocalNftPolicy(basePolicy string) string {
+	lines := strings.Split(basePolicy, "\n")
+	out := make([]string, 0, len(lines))
+	inLocalSet := false
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if inLocalSet {
+			if trimmed == "}" {
+				inLocalSet = false
+			}
+			continue
+		}
+		if isInjectedLocalNftSetHeader(trimmed) {
+			inLocalSet = true
+			continue
+		}
+		if isInjectedLocalNftRule(trimmed) {
+			continue
+		}
+		out = append(out, line)
+	}
+	return strings.Join(out, "\n")
+}
+
 func injectLocalNftPolicy(basePolicy string, setsBlock, dnsRules, netRules []string) (string, error) {
 	const (
 		tableAnchor = "table inet " + EgressTableName + " {"
 		dnsAnchor   = "udp dport 53 oifname != { \"lo\", \"CloudflareWARP\" } drop"
 		dropAnchor  = "skuid \"warp\" drop"
 	)
-	lines := strings.Split(basePolicy, "\n")
+	lines := strings.Split(stripLocalNftPolicy(basePolicy), "\n")
 	var out []string
 	var sawTable, sawDNS, sawDrop bool
 	for _, line := range lines {

@@ -367,6 +367,9 @@ func (w WGIfaceBringer) ApplyLiveConf(ctx context.Context) error {
 	if err := w.runWGCommand(ctx, "/usr/bin/wg", "setconf", "wg0", w.runtimePath("wg0-setconf.conf")); err != nil {
 		return fmt.Errorf("apply updated WireGuard configuration: %w", err)
 	}
+	if err := w.runWGCommand(ctx, "/usr/bin/wg", "set", "wg0", "fwmark", wireGuardFwMark); err != nil {
+		return fmt.Errorf("apply WireGuard fwmark after live configuration: %w", err)
+	}
 	return nil
 }
 
@@ -483,6 +486,26 @@ func triggerWireGuardHandshakeConn(conn net.Conn) (err error) {
 func (w WGIfaceBringer) cleanupAfterBringUpFailure(ctx context.Context, original error) error {
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
+	teardownArg := "--teardown"
+	stage := "routes"
+	if w.Mode == WGModeTransport {
+		teardownArg = "--transport-teardown"
+		stage = "endpoint_routes"
+	}
+	if teardownErr := w.runWGCommand(cleanupCtx, wgSetupHelperPath, teardownArg); teardownErr != nil && w.Logger != nil {
+		logging.Emit(cleanupCtx, w.Logger, slog.LevelError, logging.Record{
+			Component: logging.ComponentWireGuard,
+			Action:    logging.EventWireGuardCleanupFailed,
+			Outcome:   logging.OutcomeFailure,
+			Message:   "WireGuard route cleanup failed",
+			Err:       teardownErr,
+			ErrorCode: contracts.CodeWireGuard,
+			Attrs: []slog.Attr{
+				slog.Group("interface", slog.String("name", wgInterfaceName)),
+				slog.String("stage", stage),
+			},
+		})
+	}
 	if cleanupErr := w.runWGCommand(cleanupCtx, "/usr/sbin/ip", "link", "del", "wg0"); cleanupErr != nil && w.Logger != nil {
 		logging.Emit(cleanupCtx, w.Logger, slog.LevelError, logging.Record{
 			Component: logging.ComponentWireGuard,

@@ -385,7 +385,45 @@ func appendDnsproxyLocalUpstreams(content string, localDomains, localCIDRs, loca
 		}
 		return content + strings.Join(block, "\n") + "\n"
 	}
+	if inlineItems, ok := parseInlineYAMLList(lines[start], "upstream:"); ok {
+		expanded := make([]string, 0, 1+len(inlineItems)+len(extra))
+		expanded = append(expanded, "upstream:")
+		for _, item := range inlineItems {
+			expanded = append(expanded, fmt.Sprintf("  - %q", item))
+		}
+		expanded = append(expanded, extra...)
+		return strings.Join(slices.Concat(lines[:start], expanded, lines[end:]), "\n")
+	}
 	return strings.Join(slices.Concat(lines[:end], extra, lines[end:]), "\n")
+}
+
+func parseInlineYAMLList(line, key string) ([]string, bool) {
+	trimmed := strings.TrimSpace(line)
+	if !strings.HasPrefix(trimmed, key) {
+		return nil, false
+	}
+	rest := strings.TrimSpace(strings.TrimPrefix(trimmed, key))
+	if closeIdx := strings.LastIndex(rest, "]"); closeIdx >= 0 {
+		if commentIdx := strings.Index(rest[closeIdx+1:], "#"); commentIdx >= 0 {
+			rest = strings.TrimSpace(rest[:closeIdx+1])
+		}
+	}
+	if !strings.HasPrefix(rest, "[") || !strings.HasSuffix(rest, "]") {
+		return nil, false
+	}
+	inner := strings.TrimSpace(rest[1 : len(rest)-1])
+	if inner == "" {
+		return nil, true
+	}
+	parts := strings.Split(inner, ",")
+	items := make([]string, 0, len(parts))
+	for _, part := range parts {
+		val := strings.Trim(strings.TrimSpace(part), "\"'")
+		if val != "" {
+			items = append(items, val)
+		}
+	}
+	return items, true
 }
 
 func removeDnsproxyRuntimeConfig(path string) error {
@@ -498,6 +536,13 @@ func parseDnsproxyDoHUpstreamsContent(content string) []string {
 		return nil
 	}
 	var upstreams []string
+	if inlineItems, ok := parseInlineYAMLList(lines[start], "upstream:"); ok {
+		for _, val := range inlineItems {
+			if strings.HasPrefix(val, "https://") {
+				upstreams = append(upstreams, val)
+			}
+		}
+	}
 	for _, line := range lines[start+1 : end] {
 		trimmed := strings.TrimSpace(line)
 		if !strings.HasPrefix(trimmed, "-") {

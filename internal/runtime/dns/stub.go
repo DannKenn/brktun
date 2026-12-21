@@ -1163,6 +1163,7 @@ func (s *StubServer) untrack(conn net.Conn) {
 }
 
 func (s *StubServer) handleStream(ctx context.Context, conn net.Conn) {
+	defer s.closeBestEffort(ctx, conn, "stream-conn")
 	remote := "unknown"
 	if addr := conn.RemoteAddr(); addr != nil {
 		remote = addr.String()
@@ -1181,7 +1182,6 @@ func (s *StubServer) handleStream(ctx context.Context, conn net.Conn) {
 			Message:   "Stub TCP query exceeded maximum frame size",
 			Attrs:     []slog.Attr{slog.Group("dns", slog.String("protocol", "tcp"), slog.Int("bytes", int(length)))},
 		})
-		s.closeBestEffort(ctx, conn, "oversize-conn")
 		return
 	}
 	pkt := make([]byte, length)
@@ -1268,13 +1268,13 @@ func readExactly(conn net.Conn, buf []byte) error {
 }
 
 // queryBudget bounds one client query end to end: every upstream gets a
-// full UpstreamTimeout attempt, so failover can never starve behind an
-// already-consumed shared deadline. Still strictly bounded.
+// full UpstreamTimeout attempt across both UDP and TCP fallback, so failover
+// can never starve behind an already-consumed shared deadline.
 func (s *StubServer) queryBudget() time.Duration {
 	s.mu.Lock()
 	upstreamCount := len(s.cfg.Upstreams)
 	s.mu.Unlock()
-	return s.cfg.UpstreamTimeout * time.Duration(upstreamCount+1)
+	return s.cfg.UpstreamTimeout * time.Duration(2*upstreamCount+1)
 }
 
 // forward relays one query over UDP first (matching warp-svc's captive-portal

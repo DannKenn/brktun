@@ -86,6 +86,9 @@ func (c *Controller) reconcileDNSSECCanary(ctx context.Context) []contracts.Even
 	// path so an ML-DSA regression alarms while classic stays green.
 	if !skipped && !proven && !c.config.DisableMLDSAProof {
 		c.evalMLDSAProofLeg(ctx, prove, interval, &res)
+		c.mu.Lock()
+		proven = c.mldsaProven
+		c.mu.Unlock()
 	}
 	return c.applyCanaryRound(ctx, now, interval, skipped, res, proven)
 }
@@ -290,8 +293,8 @@ func (c *Controller) applyCanaryRound(ctx context.Context, now time.Time, interv
 		if c.canaryUnknownSince.IsZero() {
 			c.canaryUnknownSince = now
 		}
-		if !c.canaryAlarmed && now.Sub(c.canaryUnknownSince) >= dns.DNSSECCanaryUnknownAlarmAfter {
-			c.canaryAlarmed = true
+		if !c.canaryUnknownAlarmed && !c.canaryAlarmed && now.Sub(c.canaryUnknownSince) >= dns.DNSSECCanaryUnknownAlarmAfter {
+			c.canaryUnknownAlarmed = true
 			return []contracts.Event{{Type: contracts.EventDNSSECCanaryFailed, Detail: "which=canary cause=unknown-prolonged", Err: errors.New("dnssec validation canary unknown for prolonged duration")}}
 		}
 		// Transport failure judges nothing: a half-answered round
@@ -306,8 +309,9 @@ func (c *Controller) applyCanaryRound(ctx context.Context, now time.Time, interv
 		c.canaryConsecFails = 0
 		c.canaryFailLog.reset()
 		c.canaryLastDetail = ""
-		if c.canaryAlarmed {
+		if c.canaryAlarmed || c.canaryUnknownAlarmed {
 			c.canaryAlarmed = false
+			c.canaryUnknownAlarmed = false
 			return []contracts.Event{{Type: contracts.EventRecovered, Detail: "dnssec-canary cause=healed"}}
 		}
 		return nil
@@ -315,6 +319,7 @@ func (c *Controller) applyCanaryRound(ctx context.Context, now time.Time, interv
 	c.canaryConsecFails++
 	if c.canaryConsecFails >= dns.DNSSECCanaryFailThreshold && !c.canaryAlarmed {
 		c.canaryAlarmed = true
+		c.canaryUnknownAlarmed = false
 		return []contracts.Event{{Type: contracts.EventDNSSECCanaryFailed, Detail: res.Describe(), Err: errors.New("dnssec validation canary failed")}}
 	}
 	return nil
@@ -426,7 +431,7 @@ func (c *Controller) reconcileLocalDNSProbe(ctx context.Context) {
 	}
 	probeCtx, cancel := context.WithTimeout(ctx, dns.CanaryQueryTimeout)
 	defer cancel()
-	err := dns.ProbeDNS(probeCtx, addr, name, 1, false)
+	err := dns.ProbeLocalDNS(probeCtx, addr, name, 1)
 	if errors.Is(err, context.Canceled) && (ctx.Err() != nil || c.isStopped()) {
 		return
 	}
@@ -538,20 +543,25 @@ func (c *Controller) triggerDNSSECCanary(ctx context.Context) []contracts.Event 
 	if c.config.DNSSECCanaryAddress == "" || c.config.Kresd == nil {
 		return nil
 	}
+	bgCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 50*time.Second)
 	c.mu.Lock()
 	if c.canaryRunning || c.stopped || (!c.canaryNextRun.IsZero() && c.now().Before(c.canaryNextRun)) {
 		c.mu.Unlock()
+		cancel()
 		return nil
 	}
 	c.canaryRunning = true
+	c.canaryCancel = cancel
+	c.canaryWG.Add(1)
 	c.mu.Unlock()
 
-	bgCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 50*time.Second)
 	go func() {
+		defer c.canaryWG.Done()
 		defer cancel()
 		defer func() {
 			c.mu.Lock()
 			c.canaryRunning = false
+			c.canaryCancel = nil
 			c.mu.Unlock()
 		}()
 		c.runDNSSECCanaryBackground(bgCtx)

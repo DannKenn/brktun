@@ -92,18 +92,27 @@ func serveStandby(ctx context.Context, cfg standby.Config, logger *slog.Logger) 
 		Action: logging.EventStandbyStarted, Attrs: startedAttrs,
 	})
 	monitorCtx, cancelMonitor := context.WithCancel(ctx)
+	var monitorWG sync.WaitGroup
+	defer monitorWG.Wait()
 	defer cancelMonitor()
+	spawnMonitor := func(fn func()) {
+		monitorWG.Add(1)
+		go func() {
+			defer monitorWG.Done()
+			fn()
+		}()
+	}
 	alerts := &events{pending: make(chan report.Event, 16), logger: logger}
-	go alerts.publish(monitorCtx, cfg.EventDir)
-	go monitorTelemetry(monitorCtx, server, alerts)
+	spawnMonitor(func() { alerts.publish(monitorCtx, cfg.EventDir) })
+	spawnMonitor(func() { monitorTelemetry(monitorCtx, server, alerts) })
 	if (cfg.HFPStateDir != "" || cfg.HFPPrimaryURL != "") && cfg.PrimaryEnabled && cfg.StandbyEnabled {
-		go monitorHFP(monitorCtx, server, cfg, alerts)
+		spawnMonitor(func() { monitorHFP(monitorCtx, server, cfg, alerts) })
 	}
 	if cfg.Probe.Enabled {
-		go monitorSOCKSProbe(monitorCtx, server, cfg, logger)
+		spawnMonitor(func() { monitorSOCKSProbe(monitorCtx, server, cfg, logger) })
 	}
 	if rawPrimary, rawStandby := cfg.PrimaryEndpoint, cfg.StandbyEndpoint; (rawPrimary != "" || rawStandby != "") && cfg.PrimaryEnabled && cfg.StandbyEnabled {
-		go refreshHostnameEndpoints(monitorCtx, logger, server, rawPrimary, rawStandby)
+		spawnMonitor(func() { refreshHostnameEndpoints(monitorCtx, logger, server, rawPrimary, rawStandby) })
 	}
 	if err := server.ListenAndServe(ctx); err != nil {
 		return fmt.Errorf("serve standby: %w", err)

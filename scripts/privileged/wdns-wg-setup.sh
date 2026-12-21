@@ -333,6 +333,8 @@ def parse_conf():
 
 def sync_addresses(wanted):
     wanted_set = {str(item) for item in wanted}
+    for item in wanted:
+        run(IP, "addr", "replace", str(item), "dev", WG)
     for iface in ipj("addr", "show", "dev", WG):
         for info in iface.get("addr_info", []):
             if info.get("scope") == "link" or not info.get("local"):
@@ -340,8 +342,6 @@ def sync_addresses(wanted):
             current = str(ipaddress.ip_interface("%s/%s" % (info["local"], info["prefixlen"])))
             if current not in wanted_set:
                 run(IP, "addr", "del", current, "dev", WG)
-    for item in wanted:
-        run(IP, "addr", "replace", str(item), "dev", WG)
 
 
 def route_covering(peer):
@@ -415,8 +415,6 @@ def up():
     run(IP, "link", "set", WG, "up")
     peer = conf["endpoint"]
     old = read_state()
-    if old is not None and old != peer:
-        endpoint_route_del(old)
     family, route = route_covering(peer)
     args = [family, "route", "replace", "%s/%d" % (peer, peer.max_prefixlen)]
     if route.get("gateway"):
@@ -424,6 +422,8 @@ def up():
     run(IP, *args, "dev", route["dev"], "proto", "static")
     with open(STATE, "w", encoding="utf-8") as handle:
         handle.write("%s\n" % peer)
+    if old is not None and old != peer:
+        endpoint_route_del(old)
     sync_routes(conf["allowed"])
 
 
@@ -453,11 +453,33 @@ case "${1-}" in
 	read_config
 	/usr/sbin/ip link set wg0 mtu "${mtu}"
 	default_routes=$(/usr/sbin/ip -4 route show default || true)
-	gateway=$(printf '%s\n' "${default_routes}" | awk '/^default/ { print $3; exit }')
-	[ -n "${gateway}" ] || fail "could not determine IPv4 default gateway"
+	default_route_info=$(printf '%s\n' "${default_routes}" | awk '
+		/^default[[:space:]]/ {
+			gw = ""
+			dev = ""
+			for (i = 2; i <= NF; i++) {
+				if ($i == "via" && i + 1 <= NF && gw == "") {
+					gw = $(i + 1)
+					i++
+				} else if ($i == "dev" && i + 1 <= NF && dev == "") {
+					dev = $(i + 1)
+					i++
+				}
+			}
+			print gw "\t" dev
+			exit
+		}
+	')
+	gateway=$(printf '%s\n' "${default_route_info}" | awk -F '\t' '{ print $1 }')
+	default_dev=$(printf '%s\n' "${default_route_info}" | awk -F '\t' '{ print $2 }')
+	[ -n "${gateway}" ] || [ -n "${default_dev}" ] || fail "could not determine IPv4 default gateway or device"
 	/usr/sbin/ip -4 addr replace "${addr}" dev wg0
 	/usr/sbin/ip link set wg0 up
-	/usr/sbin/ip -4 route replace "${peer_ip}/32" via "${gateway}"
+	if [ -n "${gateway}" ]; then
+		/usr/sbin/ip -4 route replace "${peer_ip}/32" via "${gateway}"
+	else
+		/usr/sbin/ip -4 route replace "${peer_ip}/32" dev "${default_dev}"
+	fi
 	# Defense in depth: a stale default via wg0 from a previous life must
 	# never survive setup (DNS-only contract, gate S1).
 	/usr/sbin/ip -4 route del default dev wg0 2>/dev/null || true
@@ -601,10 +623,21 @@ print(json.dumps(doc, sort_keys=True))
 	[ "$#" -eq 1 ] || fail "usage: wdns-wg-setup --teardown"
 	# Atomicity = fail-closed: routes AND shim die together, so no orphan
 	# shim can survive wg0 and fall back to WAN DNS (B2-A proof).
+	# Config parsing must be non-fatal here: a corrupt wg0.conf or an
+	# unresolvable peer hostname must never skip resolver/pin/shim cleanup.
 	if [ -r "${conf}" ]; then
-		read_config
-		/usr/sbin/ip -4 route del "${peer_ip}/32" 2>/dev/null || true
-		unpin_main_table "${peer_ip}"
+		set +e
+		peer_ip=$(
+			set -e
+			read_config
+			printf '%s\n' "${peer_ip}"
+		)
+		read_rc=$?
+		set -e
+		if [ "${read_rc}" -eq 0 ] && [ -n "${peer_ip}" ]; then
+			/usr/sbin/ip -4 route del "${peer_ip}/32" 2>/dev/null || true
+			unpin_main_table "${peer_ip}"
+		fi
 	fi
 	if [ -r "${resolvers_file}" ]; then
 		while IFS= read -r resolver || [ -n "${resolver}" ]; do

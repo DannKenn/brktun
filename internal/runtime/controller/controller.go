@@ -300,6 +300,7 @@ type ControllerConfig struct {
 	LogSteadyState bool
 	// Resolv trigger knobs (debounced inotify rewrite); zero selects the
 	// appconfig defaults (see resolvKnobs). Wired from RESOLV_* env.
+	ResolvConfPath      string
 	ResolvDebounce      time.Duration
 	ResolvMaxWait       time.Duration
 	ResolvFlapMax       int
@@ -422,6 +423,8 @@ type Controller struct {
 	kresdAttempts             int
 	kresdLastStart            time.Time
 	canaryRunning             bool
+	canaryCancel              context.CancelFunc
+	canaryWG                  sync.WaitGroup
 	// wanDownObserved latches an observed outage so its end emits a
 	// VISIBLE close line. leaseViolated does the same for resolver
 	// lease breaks. Guarded by mu; zero values assume a clean slate
@@ -463,6 +466,7 @@ type Controller struct {
 	canaryUnknownSince    time.Time
 	canaryConsecFails     int
 	canaryAlarmed         bool
+	canaryUnknownAlarmed  bool
 	// canaryLastOutcome feeds the visibility line only (healthy /
 	// failing / skipped): transitions and failures log, steady state
 	// stays silent. Guarded by mu; empty means unreported.
@@ -2854,7 +2858,7 @@ func (c *Controller) ensureResolverWatcherWith(ctx context.Context, start func(s
 			return
 		}
 	}
-	watcher, err := start(filepath.Dir(dns.DefaultResolvConfPath), c.config.Logger)
+	watcher, err := start(filepath.Dir(c.resolvConfPath()), c.config.Logger)
 	if err != nil {
 		if !c.resolverWatchFailed {
 			c.resolverWatchFailed = true
@@ -2876,6 +2880,13 @@ func (c *Controller) ensureResolverWatcherWith(ctx context.Context, start func(s
 
 // resolvKnobsAccepted returns just the accepted-writer set (normalized)
 // for the classify call site.
+func (c *Controller) resolvConfPath() string {
+	if path := strings.TrimSpace(c.config.ResolvConfPath); path != "" {
+		return path
+	}
+	return dns.DefaultResolvConfPath
+}
+
 func (c *Controller) resolvKnobsAccepted() []string {
 	_, _, _, _, _, accepted := c.resolvKnobs()
 	return accepted
@@ -2913,6 +2924,11 @@ func (c *Controller) reconcileResolverMismatch(ctx context.Context, verifyErr er
 		c.resolvDeb.NoteEvent(now)
 		coalesced = 1
 	}
+	if watcher == nil && c.resolverWatchFailed {
+		// Without a watcher (init failed), keep immediate behavior so a
+		// missed event can never strand a broken lease.
+		fire = true
+	}
 	if !fire {
 		c.mu.Unlock()
 		return nil, nil
@@ -2928,7 +2944,7 @@ func (c *Controller) reconcileResolverMismatch(ctx context.Context, verifyErr er
 		return nil, nil
 	}
 	// A failed read leaves no nameservers, which classifies as unknown.
-	_, current, readErr := dns.ReadResolvSnapshot(dns.DefaultResolvConfPath)
+	_, current, readErr := dns.ReadResolvSnapshot(c.resolvConfPath())
 	if readErr != nil {
 		current = nil
 	}
@@ -2962,6 +2978,10 @@ func (c *Controller) reconcileResolverMismatch(ctx context.Context, verifyErr er
 	te, terr := c.transitionResolver(ctx)
 	events = append(events, te...)
 	if terr != nil {
+		c.mu.Lock()
+		c.resolvFlap.DidRewrite(now)
+		c.resolvDeb.Reset()
+		c.mu.Unlock()
 		return events, terr
 	}
 	c.mu.Lock()
@@ -3163,12 +3183,18 @@ func (c *Controller) Shutdown(ctx context.Context) error {
 	// the snapshot below is retaken after the recovery has unwound.
 	cancelRecovery := c.recoveryCancel
 	c.recoveryCancel = nil
+	cancelCanary := c.canaryCancel
+	c.canaryCancel = nil
 	preShutdown := c.preShutdown
 	c.preShutdown = nil
 	c.mu.Unlock()
 	if cancelRecovery != nil {
 		cancelRecovery()
 	}
+	if cancelCanary != nil {
+		cancelCanary()
+	}
+	c.canaryWG.Wait()
 	c.recoveryMu.Lock()
 	defer c.recoveryMu.Unlock()
 	if preShutdown != nil {

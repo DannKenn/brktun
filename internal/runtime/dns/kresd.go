@@ -868,7 +868,7 @@ func cleanupStaleKresdProcessesIn(procRoot string, self, uid int, runtimePaths [
 	for _, pid := range supervisorPIDs {
 		killPID(pid)
 	}
-	return staleKresdCleanupErrors(errs, workerPIDs, runtimePaths, reap, remove)
+	return staleKresdCleanupErrors(errs, append(workerPIDs, supervisorPIDs...), runtimePaths, reap, remove)
 }
 
 func staleKresdCleanupErrors(errs []error, workerPIDs []int, runtimePaths []string, reap func(int) error, remove func(string) error) error {
@@ -1091,6 +1091,17 @@ func (e *localDNSError) Error() string {
 func (e *localDNSError) Unwrap() error { return e.err }
 
 func ProbeDNS(ctx context.Context, address, name string, qtype uint16, allowNXDomain bool) error {
+	return probeDNSWithPolicy(ctx, address, name, qtype, allowNXDomain, !allowNXDomain)
+}
+
+// ProbeLocalDNS queries a local DNS name and requires NOERROR (rcode=0),
+// rejecting SERVFAIL (rcode=2) and NXDOMAIN (rcode=3) so local DNS outages
+// cannot be masked as healthy.
+func ProbeLocalDNS(ctx context.Context, address, name string, qtype uint16) error {
+	return probeDNSWithPolicy(ctx, address, name, qtype, false, false)
+}
+
+func probeDNSWithPolicy(ctx context.Context, address, name string, qtype uint16, allowNXDomain, allowServFail bool) error {
 	packet := dnsQuery(name, qtype)
 	if len(packet) == 0 {
 		return errInvalidDNSQueryName
@@ -1104,18 +1115,22 @@ func ProbeDNS(ctx context.Context, address, name string, qtype uint16, allowNXDo
 	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
 		deadline = ctxDeadline
 	}
-	return probeDNSConnContext(ctx, udp, packet, allowNXDomain, deadline)
+	return probeDNSConnContextWithPolicy(ctx, udp, packet, allowNXDomain, allowServFail, deadline)
 }
 
 func probeDNSConnContext(ctx context.Context, udp net.Conn, packet []byte, allowNXDomain bool, deadline time.Time) error {
+	return probeDNSConnContextWithPolicy(ctx, udp, packet, allowNXDomain, !allowNXDomain, deadline)
+}
+
+func probeDNSConnContextWithPolicy(ctx context.Context, udp net.Conn, packet []byte, allowNXDomain, allowServFail bool, deadline time.Time) error {
 	if ctx.Done() == nil {
-		return probeDNSConnWithDeadline(udp, packet, allowNXDomain, deadline)
+		return probeDNSConnWithDeadlineAndPolicy(udp, packet, allowNXDomain, allowServFail, deadline)
 	}
 	cancelResult := make(chan error, 1)
 	stopCancel := context.AfterFunc(ctx, func() {
 		cancelResult <- udp.SetReadDeadline(time.Now())
 	})
-	probeErr := probeDNSConnWithDeadline(udp, packet, allowNXDomain, deadline)
+	probeErr := probeDNSConnWithDeadlineAndPolicy(udp, packet, allowNXDomain, allowServFail, deadline)
 	if !stopCancel() {
 		if err := <-cancelResult; err != nil && !errors.Is(err, net.ErrClosed) {
 			return errors.Join(probeErr, wrapLocalDNSError("interrupt local DNS UDP read", err))
@@ -1129,6 +1144,10 @@ func probeDNSConn(udp net.Conn, packet []byte, allowNXDomain bool) error {
 }
 
 func probeDNSConnWithDeadline(udp net.Conn, packet []byte, allowNXDomain bool, deadline time.Time) error {
+	return probeDNSConnWithDeadlineAndPolicy(udp, packet, allowNXDomain, !allowNXDomain, deadline)
+}
+
+func probeDNSConnWithDeadlineAndPolicy(udp net.Conn, packet []byte, allowNXDomain, allowServFail bool, deadline time.Time) error {
 	if _, err := udp.Write(packet); err != nil {
 		if closeErr := udp.Close(); closeErr != nil {
 			return errors.Join(wrapLocalDNSError("write local DNS UDP query", err), wrapLocalDNSError("close local DNS UDP after write failure", closeErr))
@@ -1154,7 +1173,7 @@ func probeDNSConnWithDeadline(udp net.Conn, packet []byte, allowNXDomain bool, d
 		}
 		return errors.Join(errs...)
 	}
-	return validateDNSResponse(packet, response[:n], allowNXDomain)
+	return validateDNSResponseWithPolicy(packet, response[:n], allowNXDomain, allowServFail)
 }
 
 func probeDNSTCP(ctx context.Context, address, name string) error {
@@ -1270,6 +1289,10 @@ func SplitDNSName(name string) []string {
 }
 
 func validateDNSResponse(query, response []byte, allowNXDomain bool) error {
+	return validateDNSResponseWithPolicy(query, response, allowNXDomain, !allowNXDomain)
+}
+
+func validateDNSResponseWithPolicy(query, response []byte, allowNXDomain, allowServFail bool) error {
 	if len(response) < 12 || len(query) < 2 || binary.BigEndian.Uint16(response[:2]) != binary.BigEndian.Uint16(query[:2]) {
 		return errors.New("invalid local DNS response identity")
 	}
@@ -1281,7 +1304,7 @@ func validateDNSResponse(query, response []byte, allowNXDomain bool) error {
 	if rcode == 3 && allowNXDomain {
 		return nil
 	}
-	if rcode == 2 && !allowNXDomain {
+	if rcode == 2 && allowServFail {
 		return nil
 	}
 	if rcode != 0 {

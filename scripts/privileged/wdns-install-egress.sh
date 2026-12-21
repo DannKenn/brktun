@@ -38,7 +38,9 @@ esac
 [ -f "${src}" ] || die "refusing unreadable src ${src}" 2
 
 tmp=$(mktemp /tmp/wdns-egress-verify-XXXXXX) || die "snapshot failed" 1
-trap 'rm -f "$tmp"' EXIT INT TERM
+staged_dst=""
+backup=""
+trap 'rm -f "${tmp}" "${staged_dst}" "${backup}"' EXIT INT TERM
 chmod 0600 "${tmp}" || die "snapshot chmod failed" 1
 cp "${src}" "${tmp}" || die "snapshot copy failed" 1
 
@@ -153,11 +155,31 @@ for match in re.finditer(r"set\s+(wdns_local_(?:nets6?|dns6?))\s*\{", active):
             sys.exit(1)
 PYEOF
 
-cp "${tmp}" "${eff_dst}" || die "copy failed" 1
-chmod 0644 "${eff_dst}" || die "chmod failed" 1
-cmp -s "${tmp}" "${eff_dst}" || die "read-back mismatch after install" 1
+if [ "${WDNS_EGRESS_SKIP_NFT:-}" != "1" ]; then
+	/usr/sbin/nft -c -f "${tmp}" || die "nft check failed" 1
+fi
+
+dst_dir=$(dirname "${eff_dst}")
+staged_dst=$(mktemp "${dst_dir}/.wdns-egress-install-XXXXXX") || die "stage failed" 1
+cp "${tmp}" "${staged_dst}" || die "copy failed" 1
+chmod 0644 "${staged_dst}" || die "chmod failed" 1
+cmp -s "${tmp}" "${staged_dst}" || die "read-back mismatch after install" 1
+
+if [ -f "${eff_dst}" ]; then
+	backup=$(mktemp "${dst_dir}/.wdns-egress-backup-XXXXXX") || die "backup stage failed" 1
+	cp -p "${eff_dst}" "${backup}" || die "backup copy failed" 1
+fi
+
+mv -f "${staged_dst}" "${eff_dst}" || die "atomic install failed" 1
+staged_dst=""
 
 if [ "${WDNS_EGRESS_SKIP_NFT:-}" != "1" ]; then
-	/usr/sbin/nft -f "${eff_dst}" || die "nft load failed" 1
+	if ! /usr/sbin/nft -f "${eff_dst}"; then
+		if [ -n "${backup}" ] && [ -f "${backup}" ]; then
+			mv -f "${backup}" "${eff_dst}" 2>/dev/null || true
+			backup=""
+		fi
+		die "nft load failed" 1
+	fi
 fi
 exit 0

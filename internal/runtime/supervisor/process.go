@@ -163,6 +163,7 @@ type Process struct {
 	result      Exit
 	stopClass   ExitClass
 	stopStarted bool
+	reaped      bool
 }
 type stopRequest struct {
 	grace time.Duration
@@ -1283,24 +1284,27 @@ func (p *Process) wait(ctx context.Context, stdoutDone, stderrDone <-chan pipeRe
 	unregisterManagedPID(p.proc.Pid)
 	managedChildren.Unlock()
 	notifyManagedWait()
-	p.mu.RLock()
+	p.mu.Lock()
 	stopStarted := p.stopStarted
-	p.mu.RUnlock()
+	p.reaped = true
+	var cleanupErr error
 	if !stopStarted {
-		if cleanupErr := p.send(syscall.SIGKILL); cleanupErr != nil && !errors.Is(cleanupErr, syscall.ESRCH) && p.logger != nil {
-			normComp, procName := logging.NormalizeProcessComponent(p.component)
-			logging.Emit(ctx, p.logger, slog.LevelError, logging.Record{
-				Component: normComp,
-				Action:    logging.EventProcessOrphanCleanupFailed,
-				Outcome:   logging.OutcomeFailure,
-				Message:   "Failed to terminate orphaned child process",
-				Err:       cleanupErr,
-				ErrorCode: contracts.CodeProcessOrphan,
-				Attrs: []slog.Attr{
-					slog.Group(logKeyProcess, slog.String(logKeyName, procName), slog.Int(logKeyPID, p.proc.Pid)),
-				},
-			})
-		}
+		cleanupErr = p.send(syscall.SIGKILL)
+	}
+	p.mu.Unlock()
+	if cleanupErr != nil && !errors.Is(cleanupErr, syscall.ESRCH) && p.logger != nil {
+		normComp, procName := logging.NormalizeProcessComponent(p.component)
+		logging.Emit(ctx, p.logger, slog.LevelError, logging.Record{
+			Component: normComp,
+			Action:    logging.EventProcessOrphanCleanupFailed,
+			Outcome:   logging.OutcomeFailure,
+			Message:   "Failed to terminate orphaned child process",
+			Err:       cleanupErr,
+			ErrorCode: contracts.CodeProcessOrphan,
+			Attrs: []slog.Attr{
+				slog.Group(logKeyProcess, slog.String(logKeyName, procName), slog.Int(logKeyPID, p.proc.Pid)),
+			},
+		})
 	}
 	stdout := <-stdoutDone
 	stderr := <-stderrDone
@@ -1308,8 +1312,13 @@ func (p *Process) wait(ctx context.Context, stdoutDone, stderrDone <-chan pipeRe
 	p.mu.Lock()
 	if p.stopClass != ExitUnknown {
 		result.Class = p.stopClass
-		if result.Class == ExitCanceled || result.Class == ExitTimedOut {
+		switch result.Class {
+		case ExitCanceled:
 			result.Err = context.Canceled
+		case ExitTimedOut:
+			result.Err = context.DeadlineExceeded
+		case ExitUnknown, ExitCode, ExitSignal:
+			// classify's own error stands.
 		}
 	}
 	p.result = result
@@ -1446,7 +1455,7 @@ func (p *Process) send(sig syscall.Signal) error {
 
 func (p *Process) stopOwned(req stopRequest) error {
 	p.mu.Lock()
-	if p.stopStarted {
+	if p.stopStarted || p.reaped {
 		p.mu.Unlock()
 		return ErrAlreadyStopped
 	}
