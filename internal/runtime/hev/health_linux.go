@@ -62,16 +62,19 @@ func (s *Service) monitorWith(ctx context.Context, cfg config.HevConfig, done <-
 				if !s.ready.Swap(true) {
 					logging.Emit(ctx, logger, slog.LevelInfo, logging.Record{Action: logging.EventHevReady, Outcome: logging.OutcomeSuccess})
 				}
-			} else {
-				if s.ready.Swap(false) {
-					logging.Emit(ctx, logger, slog.LevelWarn, logging.Record{
-						Action: logging.EventHevProbeFailed, Outcome: logging.OutcomeFailure, Err: err, ErrorCode: "E_HEV_PROBE",
-					})
-				}
-				failures++
-				if failures == probeFailureLimit {
-					return fmt.Errorf("%w: %w", errProbeHealth, err)
-				}
+				continue
+			}
+			if ctx.Err() != nil || errors.Is(err, context.Canceled) {
+				return fmt.Errorf("monitor Hev health: %w", ctx.Err())
+			}
+			if s.ready.Swap(false) {
+				logging.Emit(ctx, logger, slog.LevelWarn, logging.Record{
+					Action: logging.EventHevProbeFailed, Outcome: logging.OutcomeFailure, Err: err, ErrorCode: "E_HEV_PROBE",
+				})
+			}
+			failures++
+			if failures == probeFailureLimit {
+				return fmt.Errorf("%w: %w", errProbeHealth, err)
 			}
 		}
 	}

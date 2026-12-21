@@ -29,7 +29,7 @@ enforce) ;;
 esac
 
 url=${WDNS_READINESS_STATUS_URL:-http://127.0.0.1:8081/status}
-body=$(curl -sS --max-time 3 "${url}") || fail "dnssec canary: cannot read ${url}"
+body=$(curl -sS --noproxy '*' --max-time 3 "${url}") || fail "dnssec canary: cannot read ${url}"
 printf '%s' "${body}" | python3 -c '
 import json
 import sys

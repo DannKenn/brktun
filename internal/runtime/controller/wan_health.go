@@ -4,6 +4,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"reflect"
@@ -324,7 +325,9 @@ func (c *Controller) evaluateUnderlayProbeFresh(ctx context.Context) netpath.Und
 	}
 	wan, probeErr := c.config.WAN.Probe(ctx)
 	h := netpath.PathHealthy
-	if probeErr != nil || wan.Status != health.Healthy {
+	if errors.Is(probeErr, context.Canceled) && (ctx.Err() != nil || c.isStopped()) {
+		h = netpath.PathNotObservable
+	} else if probeErr != nil || wan.Status != health.Healthy {
 		h = netpath.PathUnavailable
 	}
 	return netpath.UnderlayProbeOutcome{
@@ -439,7 +442,7 @@ func (c *Controller) observeWarpStatusAndDataPlane(
 		default:
 			status, statusResult, statusErr = c.config.CLI.ReadStatus(opCtx)
 		}
-		if statusErr != nil {
+		if statusErr != nil && !c.isCanceledShutdown(opCtx, statusErr) {
 			// Report CLI status failure as an explicit observation without halting
 			// recovery FSM progress; preserve healthy/degraded data-plane signal.
 			obsEvents = append(obsEvents, contracts.Event{
@@ -447,6 +450,8 @@ func (c *Controller) observeWarpStatusAndDataPlane(
 				Detail: statusResult.Exit.Stderr,
 				Err:    statusErr,
 			})
+		}
+		if statusErr != nil {
 			tunnelReady = dataReady
 		} else {
 			tunnelReady = status == warp.StatusConnected

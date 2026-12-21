@@ -152,13 +152,15 @@ func ParseExtraRoutes(raw string) ([]ExtraRoute, error) {
 }
 
 // ValidateExtraRoute validates and canonicalizes a single ExtraRoute.
+var limitedBroadcastIPv4 = netip.AddrFrom4([4]byte{255, 255, 255, 255})
+
 func ValidateExtraRoute(route ExtraRoute) (ExtraRoute, error) {
 	prefix, err := netip.ParsePrefix(strings.TrimSpace(route.Destination))
 	if err != nil || !prefix.IsValid() || prefix != prefix.Masked() || prefix.Bits() == 0 {
 		return ExtraRoute{}, fmt.Errorf("destination %q must be a canonical non-default CIDR prefix", route.Destination)
 	}
 	dstAddr := prefix.Addr()
-	if dstAddr.IsUnspecified() || dstAddr.IsLoopback() || dstAddr.IsMulticast() || dstAddr.Is4In6() {
+	if dstAddr.IsUnspecified() || dstAddr.IsLoopback() || dstAddr.IsMulticast() || dstAddr == limitedBroadcastIPv4 || dstAddr.Is4In6() {
 		return ExtraRoute{}, fmt.Errorf("destination %q must be a routable unicast CIDR prefix", route.Destination)
 	}
 	gw, err := parseUnicastGatewayAddr(strings.TrimSpace(route.Gateway))
@@ -176,7 +178,7 @@ func parseUnicastGatewayAddr(raw string) (netip.Addr, error) {
 	if err != nil || !addr.IsValid() || addr.Zone() != "" || addr.Is4In6() {
 		return netip.Addr{}, errors.New("gateway must be an IP literal")
 	}
-	if addr.IsUnspecified() || addr.IsLoopback() || addr.IsMulticast() {
+	if addr.IsUnspecified() || addr.IsLoopback() || addr.IsMulticast() || addr == limitedBroadcastIPv4 {
 		return netip.Addr{}, errors.New("gateway must be a routable unicast IP address")
 	}
 	return addr, nil
@@ -987,6 +989,9 @@ func parseWGDuration(key, raw string, def, minVal, maxVal time.Duration) (time.D
 	}
 	var parsed time.Duration
 	if secs, err := strconv.Atoi(trimmed); err == nil {
+		if secs < 0 || int64(secs) > int64(maxVal/time.Second) {
+			return 0, &envConfigError{key: key, err: fmt.Errorf("%w %s %q: must be within [%s, %s]", errInvalidEnvDuration, key, raw, minVal, maxVal)}
+		}
 		parsed = time.Duration(secs) * time.Second
 	} else {
 		var durErr error
@@ -1369,10 +1374,10 @@ func parseLogComponents(env map[string]string) (map[string]string, error) {
 func parseGostAccessLogLevel(raw string) (string, error) {
 	level := strings.ToLower(strings.TrimSpace(raw))
 	switch level {
-	case "", "info", "warn", "off":
+	case "", "debug", "info", "warn", "off":
 		return level, nil
 	default:
-		return "", &envConfigError{key: "GOST_ACCESS_LOG_LEVEL", err: fmt.Errorf("%w %q: use info, warn, off, or empty", errInvalidGostAccessLogLevel, raw)}
+		return "", &envConfigError{key: "GOST_ACCESS_LOG_LEVEL", err: fmt.Errorf("%w %q: use debug, info, warn, off, or empty", errInvalidGostAccessLogLevel, raw)}
 	}
 }
 
@@ -1515,21 +1520,21 @@ func parseWGSyncInterval(raw string) (time.Duration, error) {
 	if err != nil || num <= 0 {
 		return 0, fmt.Errorf("invalid WG_SYNC_INTERVAL %q: %w", raw, errWGSyncIntervalFormat)
 	}
-	var interval time.Duration
+	var unitDuration time.Duration
 	switch unit {
 	case "m":
-		interval = time.Duration(num) * time.Minute
+		unitDuration = time.Minute
 	case "h":
-		interval = time.Duration(num) * time.Hour
+		unitDuration = time.Hour
 	case "d":
-		interval = time.Duration(num) * 24 * time.Hour
+		unitDuration = 24 * time.Hour
 	default:
 		return 0, fmt.Errorf("invalid WG_SYNC_INTERVAL %q: %w", raw, errWGSyncIntervalFormat)
 	}
-	if interval < minWGSyncInterval || interval > maxWGSyncInterval {
+	if int64(num) > int64(maxWGSyncInterval/unitDuration) {
 		return 0, fmt.Errorf("%w %q: must be within [%s, %s]", errWGSyncIntervalRange, raw, minWGSyncInterval, maxWGSyncInterval)
 	}
-	return interval, nil
+	return time.Duration(num) * unitDuration, nil
 }
 
 func parseSleep(raw string) (time.Duration, error) {
@@ -1577,12 +1582,12 @@ func parseLocalNetworkKnobs(env map[string]string) (cidrs, dns, domains []string
 
 func (c Config) Redacted() RedactedConfig {
 	return RedactedConfig{
-		WarpSleep: c.WarpSleep, WarpAggressiveRecovery: c.WarpAggressiveRecovery, LicenseKey: c.LicenseKey.String(), GostArgs: c.GostArgs,
+		WarpSleep: c.WarpSleep, WarpAggressiveRecovery: c.WarpAggressiveRecovery, LicenseKey: c.LicenseKey.String(), GostArgs: NewSecret(c.GostArgs).String(),
 		GostEnabled:  c.GostEnabled,
 		Hev:          c.Hev,
-		GostProxyURL: c.GostProxyURL, GostAccessLogLevel: c.GostAccessLogLevel, GostNoiseLogDisable: c.GostNoiseLogDisable, ReadinessEnabled: c.ReadinessEnabled,
+		GostProxyURL: NewSecret(c.GostProxyURL).String(), GostAccessLogLevel: c.GostAccessLogLevel, GostNoiseLogDisable: c.GostNoiseLogDisable, ReadinessEnabled: c.ReadinessEnabled,
 		RegisterWhenMDMExists: c.RegisterWhenMDMExists, BetaFixHostConnectivity: c.BetaFixHostConnectivity,
-		WarpEnableNAT: c.WarpEnableNAT, DebugEnableQLog: c.DebugEnableQLog, WarpStatsLogDisable: c.WarpStatsLogDisable, WarpL4StatsBlock: c.WarpL4StatsBlock, WarpIPv6Disable: c.WarpIPv6Disable, WarpIPv4Disable: c.WarpIPv4Disable, KnotWorkerLogFile: c.KnotWorkerLogFile, KnotSupervisorLogFile: c.KnotSupervisorLogFile, KnotListenInterfaces: append([]string(nil), c.KnotListenInterfaces...), DefaultGateway: c.DefaultGateway, ExtraRoutes: append([]ExtraRoute(nil), c.ExtraRoutes...), LocalCIDRs: append([]string(nil), c.LocalCIDRs...), LocalDNS: append([]string(nil), c.LocalDNS...), LocalDomains: append([]string(nil), c.LocalDomains...), LocalProbeName: c.LocalProbeName, LocalProbeURL: c.LocalProbeURL, DisableMLDSAProof: c.DisableMLDSAProof, MLDSAProofName: c.MLDSAProofName, DNSSECCanaryPositiveName: c.DNSSECCanaryPositiveName, DNSSECCanaryNegativeName: c.DNSSECCanaryNegativeName, DNSSECCanaryReadiness: c.DNSSECCanaryReadiness, ResolvDebounce: c.ResolvDebounce, ResolvMaxWait: c.ResolvMaxWait, ResolvFlapMax: c.ResolvFlapMax, ResolvFlapWindow: c.ResolvFlapWindow, ResolvFlapCooldown: c.ResolvFlapCooldown, ResolvAcceptedAddrs: c.ResolvAcceptedAddrs, LogLevel: c.LogLevel, LogSource: c.LogSource, LogIncludeDisabled: c.LogIncludeDisabled, LogStartupSummary: c.LogStartupSummary, LogStateChangesOnly: c.LogStateChangesOnly, LogComponents: cloneStringMap(c.LogComponents),
+		WarpEnableNAT: c.WarpEnableNAT, DebugEnableQLog: c.DebugEnableQLog, WarpStatsLogDisable: c.WarpStatsLogDisable, WarpL4StatsBlock: c.WarpL4StatsBlock, WarpIPv6Disable: c.WarpIPv6Disable, WarpIPv4Disable: c.WarpIPv4Disable, KnotWorkerLogFile: c.KnotWorkerLogFile, KnotSupervisorLogFile: c.KnotSupervisorLogFile, KnotListenInterfaces: append([]string(nil), c.KnotListenInterfaces...), DefaultGateway: c.DefaultGateway, ExtraRoutes: append([]ExtraRoute(nil), c.ExtraRoutes...), LocalCIDRs: append([]string(nil), c.LocalCIDRs...), LocalDNS: append([]string(nil), c.LocalDNS...), LocalDomains: append([]string(nil), c.LocalDomains...), LocalProbeName: c.LocalProbeName, LocalProbeURL: NewSecret(c.LocalProbeURL).String(), DisableMLDSAProof: c.DisableMLDSAProof, MLDSAProofName: c.MLDSAProofName, DNSSECCanaryPositiveName: c.DNSSECCanaryPositiveName, DNSSECCanaryNegativeName: c.DNSSECCanaryNegativeName, DNSSECCanaryReadiness: c.DNSSECCanaryReadiness, ResolvDebounce: c.ResolvDebounce, ResolvMaxWait: c.ResolvMaxWait, ResolvFlapMax: c.ResolvFlapMax, ResolvFlapWindow: c.ResolvFlapWindow, ResolvFlapCooldown: c.ResolvFlapCooldown, ResolvAcceptedAddrs: append([]string(nil), c.ResolvAcceptedAddrs...), LogLevel: c.LogLevel, LogSource: c.LogSource, LogIncludeDisabled: c.LogIncludeDisabled, LogStartupSummary: c.LogStartupSummary, LogStateChangesOnly: c.LogStateChangesOnly, LogComponents: cloneStringMap(c.LogComponents),
 		WGBootstrapConf:          c.WGBootstrapConf,
 		WGSyncInterval:           c.WGSyncInterval,
 		KresdEnabled:             c.KresdEnabled,

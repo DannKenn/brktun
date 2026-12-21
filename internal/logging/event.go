@@ -142,6 +142,8 @@ const (
 	EventStandbyProbeDisagreement     EventAction = "standby.probe_hfp_disagreement"
 	EventStandbyProbePreference       EventAction = "standby.probe_preference_changed"
 	EventStandbyHFPPreference         EventAction = "standby.hfp_preference_changed"
+	EventStandbyPrimaryFluctuation    EventAction = "standby.primary_fluctuation_detected"
+	EventStandbyPrimaryStabilized     EventAction = "standby.primary_stabilized"
 	EventStandbyNotifyStarted         EventAction = "standby_notify.started"
 	EventStandbyNotifyFailed          EventAction = "standby_notify.failed"
 	EventStandbyNotifyDeliveryFailed  EventAction = "standby_notify.delivery_failed"
@@ -296,24 +298,26 @@ var eventCatalog = map[EventAction]EventSpec{
 	EventHevProbeFailed:               {Action: EventHevProbeFailed, DefaultComponent: ComponentHev, DefaultMessage: "Hev SOCKS5 UDP-over-TCP probe failed"},
 	EventHevRestartScheduled:          {Action: EventHevRestartScheduled, DefaultComponent: ComponentHev, DefaultMessage: "Hev SOCKS5 will restart"},
 	EventHevConfigCleanupFailed:       {Action: EventHevConfigCleanupFailed, DefaultComponent: ComponentHev, DefaultMessage: "Failed to remove Hev configuration"},
-	EventStandbyStarted:               {Action: EventStandbyStarted, DefaultComponent: ComponentHFP, DefaultMessage: "Starting brktun SOCKS standby"},
-	EventStandbyDisabled:              {Action: EventStandbyDisabled, DefaultComponent: ComponentHFP, DefaultMessage: "brktun SOCKS standby disabled"},
-	EventStandbyUncalibrated:          {Action: EventStandbyUncalibrated, DefaultComponent: ComponentHFP, DefaultMessage: "brktun SOCKS standby using uncalibrated laboratory timing"},
-	EventStandbyCalibrationLoaded:     {Action: EventStandbyCalibrationLoaded, DefaultComponent: ComponentHFP, DefaultMessage: "Using reviewed standby timing"},
-	EventStandbyHFPReadFailed:         {Action: EventStandbyHFPReadFailed, DefaultComponent: ComponentHFP, DefaultMessage: "Failed to read HFP observation"},
-	EventStandbyHFPReadRecovered:      {Action: EventStandbyHFPReadRecovered, DefaultComponent: ComponentHFP, DefaultMessage: "HFP observation read recovered"},
-	EventStandbyHostnameRefreshFailed: {Action: EventStandbyHostnameRefreshFailed, DefaultComponent: ComponentHFP, DefaultMessage: "Failed to refresh standby hostname endpoints"},
-	EventStandbyHostnameRefreshOk:     {Action: EventStandbyHostnameRefreshOk, DefaultComponent: ComponentHFP, DefaultMessage: "Standby hostname endpoint refresh recovered"},
-	EventStandbyFailed:                {Action: EventStandbyFailed, DefaultComponent: ComponentHFP, DefaultMessage: "Standby server failed"},
-	EventStandbyAlert:                 {Action: EventStandbyAlert, DefaultComponent: ComponentHFP, DefaultMessage: "Standby alert"},
-	EventStandbyAlertSpoolFailed:      {Action: EventStandbyAlertSpoolFailed, DefaultComponent: ComponentHFP, DefaultMessage: "Standby alert spool write failed"},
-	EventStandbyConnectCounters:       {Action: EventStandbyConnectCounters, DefaultComponent: ComponentHFP, DefaultMessage: "Standby CONNECT counters"},
-	EventStandbyAlertQueueOverflow:    {Action: EventStandbyAlertQueueOverflow, DefaultComponent: ComponentHFP, DefaultMessage: "Standby alert queue overflow"},
-	EventStandbyConnectHistogram:      {Action: EventStandbyConnectHistogram, DefaultComponent: ComponentHFP, DefaultMessage: "Standby CONNECT calibration histogram"},
+	EventStandbyStarted:               {Action: EventStandbyStarted, DefaultComponent: ComponentStandby, DefaultMessage: "Starting brktun SOCKS standby"},
+	EventStandbyDisabled:              {Action: EventStandbyDisabled, DefaultComponent: ComponentStandby, DefaultMessage: "brktun SOCKS standby disabled"},
+	EventStandbyUncalibrated:          {Action: EventStandbyUncalibrated, DefaultComponent: ComponentStandby, DefaultMessage: "brktun SOCKS standby using uncalibrated laboratory timing"},
+	EventStandbyCalibrationLoaded:     {Action: EventStandbyCalibrationLoaded, DefaultComponent: ComponentStandby, DefaultMessage: "Using reviewed standby timing"},
+	EventStandbyHFPReadFailed:         {Action: EventStandbyHFPReadFailed, DefaultComponent: ComponentStandby, DefaultMessage: "Failed to read HFP observation"},
+	EventStandbyHFPReadRecovered:      {Action: EventStandbyHFPReadRecovered, DefaultComponent: ComponentStandby, DefaultMessage: "HFP observation read recovered"},
+	EventStandbyHostnameRefreshFailed: {Action: EventStandbyHostnameRefreshFailed, DefaultComponent: ComponentStandby, DefaultMessage: "Failed to refresh standby hostname endpoints"},
+	EventStandbyHostnameRefreshOk:     {Action: EventStandbyHostnameRefreshOk, DefaultComponent: ComponentStandby, DefaultMessage: "Standby hostname endpoint refresh recovered"},
+	EventStandbyFailed:                {Action: EventStandbyFailed, DefaultComponent: ComponentStandby, DefaultMessage: "Standby server failed"},
+	EventStandbyAlert:                 {Action: EventStandbyAlert, DefaultComponent: ComponentStandby, DefaultMessage: "Standby alert"},
+	EventStandbyAlertSpoolFailed:      {Action: EventStandbyAlertSpoolFailed, DefaultComponent: ComponentStandby, DefaultMessage: "Standby alert spool write failed"},
+	EventStandbyConnectCounters:       {Action: EventStandbyConnectCounters, DefaultComponent: ComponentStandby, DefaultMessage: "Standby CONNECT counters"},
+	EventStandbyAlertQueueOverflow:    {Action: EventStandbyAlertQueueOverflow, DefaultComponent: ComponentStandby, DefaultMessage: "Standby alert queue overflow"},
+	EventStandbyConnectHistogram:      {Action: EventStandbyConnectHistogram, DefaultComponent: ComponentStandby, DefaultMessage: "Standby CONNECT calibration histogram"},
 	EventStandbyProbeRound:            {Action: EventStandbyProbeRound, DefaultComponent: ComponentHFP, DefaultMessage: "SOCKS backend probe observation"},
 	EventStandbyProbeDisagreement:     {Action: EventStandbyProbeDisagreement, DefaultComponent: ComponentHFP, DefaultMessage: "SOCKS probe and HFP disagree"},
 	EventStandbyProbePreference:       {Action: EventStandbyProbePreference, DefaultComponent: ComponentHFP, DefaultMessage: "SOCKS probe changed preferred lane"},
 	EventStandbyHFPPreference:         {Action: EventStandbyHFPPreference, DefaultComponent: ComponentHFP, DefaultMessage: "HFP observations changed preferred lane"},
+	EventStandbyPrimaryFluctuation:    {Action: EventStandbyPrimaryFluctuation, DefaultComponent: ComponentHFP, DefaultMessage: "Primary switch experiencing connection fluctuation; engaging dual-phase boost with standby"},
+	EventStandbyPrimaryStabilized:     {Action: EventStandbyPrimaryStabilized, DefaultComponent: ComponentHFP, DefaultMessage: "Primary switch stabilized; disengaging dual-phase boost"},
 	EventStandbyNotifyStarted:         {Action: EventStandbyNotifyStarted, DefaultComponent: ComponentStandbyNotify, DefaultMessage: "Starting brktun standby notification worker"},
 	EventStandbyNotifyFailed:          {Action: EventStandbyNotifyFailed, DefaultComponent: ComponentStandbyNotify, DefaultMessage: "Standby notification worker failed"},
 	EventStandbyNotifyDeliveryFailed:  {Action: EventStandbyNotifyDeliveryFailed, DefaultComponent: ComponentStandbyNotify, DefaultMessage: "Standby alert delivery failed; will retry"},
@@ -604,7 +608,7 @@ func sanitizeAttr(attr slog.Attr) (slog.Attr, bool) {
 		attr.Value = slog.StringValue(Redact(StripANSI(attr.Value.String())))
 	} else if attr.Value.Kind() == slog.KindAny {
 		if err, ok := attr.Value.Any().(error); ok {
-			attr.Value = slog.StringValue(Redact(StripANSI(err.Error())))
+			attr.Value = slog.StringValue(SanitizeErrorMessage(err.Error()))
 		}
 	}
 	return attr, true
@@ -722,7 +726,7 @@ func ValidateJSONLine(line []byte) error {
 	if !utf8.Valid(trimmed) {
 		return errors.New("log record is not valid UTF-8")
 	}
-	if bytes.Contains(trimmed, []byte{0x1b}) {
+	if bytes.Contains(trimmed, []byte{0x1b}) || bytes.Contains(bytes.ToLower(trimmed), []byte(`\u001b`)) {
 		return errors.New("log record contains ANSI escape sequences")
 	}
 

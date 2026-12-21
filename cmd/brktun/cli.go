@@ -305,7 +305,9 @@ func (p *runtimePlan) report(action string, out io.Writer) error {
 		// Never marshal Config or a raw environment. Even GOST arguments and
 		// probe URLs may contain credentials, including arbitrary query keys.
 		view := cfg.Redacted()
-		view.GostArgs, view.GostProxyURL, view.LocalProbeURL = redactedValue, redactedValue, redactedValue
+		view.GostArgs = redactedIfSet(view.GostArgs)
+		view.GostProxyURL = redactedIfSet(view.GostProxyURL)
+		view.LocalProbeURL = redactedIfSet(view.LocalProbeURL)
 		transport, err := cfg.Transport()
 		if err != nil {
 			return fmt.Errorf("resolve effective transport: %w", err)

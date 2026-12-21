@@ -72,6 +72,9 @@ func (w *LevelWatch) readTarget() (slog.Level, error) {
 }
 
 func (w *LevelWatch) reportFailure(ctx context.Context, err error) {
+	if w.Logger == nil || !w.Logger.Enabled(ctx, LevelWarn) {
+		return
+	}
 	message := Redact(StripANSI(err.Error()))
 	if message == w.errLatch {
 		return
@@ -117,15 +120,32 @@ func (w *LevelWatch) converge(ctx context.Context, target slog.Level) {
 	if target == w.applied {
 		return
 	}
-	emitLevel := max(w.applied, LevelInfo)
-	Emit(ctx, w.Logger, emitLevel, Record{
+	previous := w.applied
+	if target < previous {
+		w.Level.Set(target)
+		w.applied = target
+		Emit(ctx, w.Logger, max(target, LevelInfo), Record{
+			Component: ComponentLogging,
+			Action:    EventLogLevelChanged,
+			Outcome:   OutcomeSuccess,
+			Message:   "Log level updated",
+			Attrs: []slog.Attr{
+				slog.Group("log_level",
+					slog.String("previous", FormatLevel(previous)),
+					slog.String("current", FormatLevel(target)),
+				),
+			},
+		})
+		return
+	}
+	Emit(ctx, w.Logger, max(previous, LevelInfo), Record{
 		Component: ComponentLogging,
 		Action:    EventLogLevelChanged,
 		Outcome:   OutcomeSuccess,
 		Message:   "Log level updated",
 		Attrs: []slog.Attr{
 			slog.Group("log_level",
-				slog.String("previous", FormatLevel(w.applied)),
+				slog.String("previous", FormatLevel(previous)),
 				slog.String("current", FormatLevel(target)),
 			),
 		},

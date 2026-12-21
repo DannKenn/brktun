@@ -188,6 +188,9 @@ func logProbeHFPDisagreements(ctx context.Context, logger *slog.Logger, cfg stan
 	} else if cfg.HFPStateDir != "" {
 		p, pf, pErr, s, sf, sErr = readHFPFiles(cfg.HFPStateDir, time.Now(), maxAge)
 	}
+	if ctx.Err() != nil {
+		return
+	}
 	pf = pf && pErr == nil
 	sf = sf && sErr == nil
 	for i, item := range [2]struct {
@@ -201,6 +204,6 @@ func logProbeHFPDisagreements(ctx context.Context, logger *slog.Logger, cfg stan
 		if i == 1 {
 			name = "standby"
 		}
-		logging.Emit(ctx, logger, logging.LevelWarn, logging.Record{Action: logging.EventStandbyProbeDisagreement, Outcome: logging.OutcomeSuccess, Attrs: []slog.Attr{slog.String(logKeyLane, name), slog.Bool(logKeyHFPHealthy, item.obs.Healthy), slog.Bool(logKeyProbeHealthy, lanes[i].healthy)}})
+		logging.Emit(ctx, logger, logging.LevelWarn, logging.Record{Action: logging.EventStandbyProbeDisagreement, Outcome: logging.OutcomeUnknown, Attrs: []slog.Attr{slog.String(logKeyLane, name), slog.Bool(logKeyHFPHealthy, item.obs.Healthy), slog.Bool(logKeyProbeHealthy, lanes[i].healthy)}})
 	}
 }

@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -132,11 +133,19 @@ func exitCodeWithSource(err error, output io.Writer, logSource bool) int {
 			Err:             err,
 			ErrorCode:       contracts.CodeControllerStart,
 		}
-		if errors.Is(err, errInvalidPlan) {
+		switch {
+		case errors.Is(err, errInvalidPlan):
 			record.Action = logging.EventGatewayConfigInvalid
 			record.Message = "Invalid gateway configuration"
 			record.ErrorType = logging.ErrTypeInvalidConfig
 			record.ErrorCode = contracts.CodeConfigInvalid
+		case strings.Contains(err.Error(), "shut down controller"):
+			record.ErrorCode = contracts.CodeControllerShutdown
+		case strings.Contains(err.Error(), "assemble V1 runtime"):
+			record.ErrorCode = contracts.CodeAssemble
+		case strings.Contains(err.Error(), "listen for readiness") || strings.Contains(err.Error(), "subreaper") || strings.Contains(err.Error(), "adopted child reaper"):
+			record.TargetComponent = logging.ComponentGateway
+			record.ErrorCode = ""
 		}
 		logging.Emit(context.Background(), errLogger, slog.LevelError, record)
 		return 1
@@ -286,7 +295,10 @@ func runOnAddressWithDeps(ctx context.Context, plan *runtimePlan, address string
 		return err
 	}
 	if cfg.Hev.Enabled {
-		stopHev := launchHev(ctx, cfg.Hev, readiness, logger)
+		stopHevOnce := launchHev(ctx, cfg.Hev, readiness, logger)
+		var once sync.Once
+		stopHev := func() { once.Do(stopHevOnce) }
+		controller.SetPreShutdown(stopHev)
 		defer stopHev()
 	}
 	if readiness != nil {
@@ -308,13 +320,15 @@ func applyGostSupervisorDefaults(cfg config.Config) {
 	supervisor.SetDefaultGostNoiseLogDisable(cfg.GostNoiseLogDisable)
 }
 
+var errTransportDisabled = errors.New("transport disabled")
+
 func transportReadinessCheck(cfg config.Config, environ []string) readinessCheck {
 	transport, err := cfg.Transport()
 	if err != nil {
 		return func(context.Context) error { return fmt.Errorf("resolve readiness transport: %w", err) }
 	}
 	if transport == config.TransportNone {
-		return func(context.Context) error { return errors.New("transport disabled") }
+		return func(context.Context) error { return errTransportDisabled }
 	}
 	return healthReadinessCheck(environ, supervisor.ProcessRunner{})
 }
@@ -1289,14 +1303,19 @@ func assembleWireGuardController(cfg config.Config, environ []string, logger *sl
 	}
 	var kresd dns.KresdStarter
 	var canaryAddr string
+	var dnsOwnerName string
 	switch {
 	case cfg.KresdEnabled:
 		kresd = kresdStarter(cfg, env, logger)
 		canaryAddr = dns.DefaultKresdAddress
+		dnsOwnerName = "kresd"
 	case cfg.DnsproxyEnabled:
 		kresd = dnsproxyStarter(cfg, env, logger)
+		dnsOwnerName = "dnsproxy"
+	default:
+		dnsOwnerName = "stub"
 	}
-	wg := wireguard.WGIfaceBringer{ConfPath: cfg.WireguardConfig, ConfData: wgConfData, Env: env, Logger: logger, Mode: wireguard.WGModeTransport, StubOwnsDNS: !cfg.KresdEnabled && !cfg.DnsproxyEnabled}
+	wg := wireguard.WGIfaceBringer{ConfPath: cfg.WireguardConfig, ConfData: wgConfData, Env: env, Logger: logger, Mode: wireguard.WGModeTransport, StubOwnsDNS: !cfg.KresdEnabled && !cfg.DnsproxyEnabled, DNSOwnerName: dnsOwnerName}
 	return newController(runtime.ControllerConfig{
 		Transport:      config.TransportWireGuard,
 		LogSteadyState: !cfg.LogStateChangesOnly,

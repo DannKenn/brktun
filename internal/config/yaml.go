@@ -66,6 +66,7 @@ var yamlSchema = map[string]map[string]yamlFieldSpec{
 		"standby_enabled":         {envKey: "FAILOVER_STANDBY_ENABLED", kind: yamlKindBool},
 		"preempt_primary":         {envKey: "FAILOVER_PREEMPT_PRIMARY", kind: yamlKindBool},
 		"listen":                  {envKey: "FAILOVER_LISTEN", kind: yamlKindScalar},
+		"http_listen":             {envKey: "FAILOVER_HTTP_LISTEN", kind: yamlKindScalar},
 		"primary":                 {envKey: "FAILOVER_PRIMARY", kind: yamlKindScalar},
 		"standby":                 {envKey: "FAILOVER_STANDBY", kind: yamlKindScalar},
 		"primary_hfp_url":         {envKey: "FAILOVER_PRIMARY_HFP_URL", kind: yamlKindScalar},

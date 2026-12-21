@@ -36,12 +36,33 @@ func main() {
 	}
 }
 
+func newStandbyLogger(output io.Writer, getenv func(string) string) *slog.Logger {
+	level := logging.LevelInfo
+	if rawLevel := getenv("LOG_LEVEL"); rawLevel != "" {
+		if parsed, err := logging.ParseLevel(rawLevel); err == nil {
+			level = parsed
+		}
+	}
+	source, sourceErr := logging.ParseSource(getenv("LOG_SOURCE"))
+	return logging.NewWithOptions(logging.Options{
+		Level:         level,
+		Output:        output,
+		DisableSource: sourceErr == nil && !source,
+	})
+}
+
 func runMain() int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	source, sourceErr := logging.ParseSource(os.Getenv("LOG_SOURCE"))
-	logger := logging.NewWithOptions(logging.Options{Output: os.Stderr, DisableSource: sourceErr == nil && !source})
-	if err := runWithLogger(ctx, os.Args[1:], logger, os.Stdout, serveStandbyWithLogger(logger)); err != nil {
+	logger := newStandbyLogger(os.Stderr, os.Getenv)
+	return runMainContext(ctx, os.Args[1:], logger, os.Stdout, serveStandbyWithLogger(logger))
+}
+
+func runMainContext(ctx context.Context, args []string, logger *slog.Logger, out io.Writer, serve func(context.Context, standby.Config) error) int {
+	if err := runWithLogger(ctx, args, logger, out, serve); err != nil {
+		if ctx.Err() != nil && errors.Is(err, context.Canceled) {
+			return 0
+		}
 		logging.Emit(ctx, logger, logging.LevelError, logging.Record{
 			Action: logging.EventStandbyFailed, Outcome: logging.OutcomeFailure, Err: err, ErrorCode: "E_STANDBY_SERVER",
 		})
@@ -61,8 +82,11 @@ func serveStandby(ctx context.Context, cfg standby.Config, logger *slog.Logger) 
 	if err != nil {
 		return fmt.Errorf("create standby server: %w", err)
 	}
-	startedAttrs := make([]slog.Attr, 0, 3)
+	startedAttrs := make([]slog.Attr, 0, 4)
 	startedAttrs = append(startedAttrs, slog.String(logKeyListen, cfg.Listen.String()))
+	if cfg.HTTPListen.IsValid() {
+		startedAttrs = append(startedAttrs, slog.String(logKeyHTTPListen, cfg.HTTPListen.String()))
+	}
 	startedAttrs = append(startedAttrs, preferredPathAttrs(server.PreferredLane())...)
 	logging.Emit(ctx, logger, logging.LevelInfo, logging.Record{
 		Action: logging.EventStandbyStarted, Attrs: startedAttrs,
@@ -97,6 +121,7 @@ func runWithLogger(ctx context.Context, args []string, logger *slog.Logger, out 
 	flags.SetOutput(io.Discard)
 	configPath := flags.String("config", config.DefaultConfigPath, "standby YAML configuration")
 	listen := flags.String("listen", cfg.Listen.String(), "TCP listen address (IP:port or :port)")
+	httpListen := flags.String("http-listen", "", "optional HTTP/HTTPS proxy TCP listen address (IP:port or :port)")
 	primary := flags.String("primary", "", "primary SOCKS5 backend address (IP:port or host:port)")
 	fallback := flags.String("standby", "", "standby SOCKS5 backend address (IP:port or host:port)")
 	hedgeMin := flags.Duration("hedge-min", cfg.HedgeMin, "minimum adaptive standby delay")
@@ -115,6 +140,7 @@ func runWithLogger(ctx context.Context, args []string, logger *slog.Logger, out 
 	hfpInterval := flags.Duration("hfp-poll-interval", 50*time.Millisecond, "worker observation poll interval")
 	hfpTolerance := flags.Uint("hfp-missed-tolerance", 3, "worker intervals tolerated before an observation is stale")
 	hfpObservationInterval := flags.Duration("hfp-observation-interval", cfg.HFPObservationInterval, "expected worker observation interval")
+	dualPhaseStabilize := flags.Duration("dual-phase-stabilize", cfg.DualPhaseStabilizeWindow, "primary stabilization window before disengaging dual-phase boost")
 	eventDir := flags.String("event-dir", "", "optional local alert spool")
 	recoveryThreshold := flags.Int("recovery-threshold", cfg.RecoveryThreshold, "recovered CONNECT count that raises an early warning")
 	recoveryWindow := flags.Duration("recovery-window", cfg.RecoveryWindow, "rolling early-warning window")
@@ -129,7 +155,7 @@ func runWithLogger(ctx context.Context, args []string, logger *slog.Logger, out 
 	if err != nil {
 		return fmt.Errorf("load standby configuration: %w", err)
 	}
-	if err := applyStandbyEnvDefaults(values, seenFlags, listen, primary, fallback, hfpPrimaryURL, hfpStandbyURL, hedgeReserve, labUncalibrated); err != nil {
+	if err := applyStandbyEnvDefaults(values, seenFlags, listen, httpListen, primary, fallback, hfpPrimaryURL, hfpStandbyURL, hedgeReserve, labUncalibrated); err != nil {
 		return err
 	}
 	enabled := values["FAILOVER_ENABLED"] == yamlTrue
@@ -143,7 +169,7 @@ func runWithLogger(ctx context.Context, args []string, logger *slog.Logger, out 
 	cfg.PrimaryEnabled = yamlEnabled(values, "FAILOVER_PRIMARY_ENABLED")
 	cfg.StandbyEnabled = yamlEnabled(values, "FAILOVER_STANDBY_ENABLED")
 	cfg.PreemptPrimary = values["FAILOVER_PREEMPT_PRIMARY"] == yamlTrue
-	if err := resolveStandbyEndpoints(ctx, &cfg, seenFlags, *listen, *primary, *fallback); err != nil {
+	if err := resolveStandbyEndpoints(ctx, &cfg, seenFlags, *listen, *httpListen, *primary, *fallback); err != nil {
 		return err
 	}
 	cfg.HedgeMin, cfg.HedgeMax, cfg.HedgeInitial = *hedgeMin, *hedgeMax, *hedgeInitial
@@ -160,6 +186,7 @@ func runWithLogger(ctx context.Context, args []string, logger *slog.Logger, out 
 	cfg.HFPFailoverAfter, cfg.HFPFailbackAfter = uint32(*hfpFailover), uint32(*hfpFailback)
 	cfg.HFPMissedTolerance = uint32(*hfpTolerance)
 	cfg.HFPObservationInterval = *hfpObservationInterval
+	cfg.DualPhaseStabilizeWindow = *dualPhaseStabilize
 	cfg.HFPPollInterval = *hfpInterval
 	if cfg.HFPPrimaryURL != "" && !seenFlags["hfp-poll-interval"] {
 		cfg.HFPPollInterval = cfg.HFPObservationInterval
@@ -369,6 +396,14 @@ func monitorHFP(ctx context.Context, server *standby.Server, cfg standby.Config,
 	if alerts != nil {
 		hfpLogger = alerts.logger
 	}
+	booster := newDualPhaseController(server, cfg, hfpLogger)
+	var sagWG sync.WaitGroup
+	sagCtx, cancelSag := context.WithCancel(ctx)
+	sagWG.Go(func() { booster.runLiveSagLoop(sagCtx) })
+	defer func() {
+		cancelSag()
+		sagWG.Wait()
+	}()
 	for ctx.Err() == nil {
 		var primary, standbyObs hfp.Observation
 		var primaryFresh, standbyFresh bool
@@ -377,6 +412,9 @@ func monitorHFP(ctx context.Context, server *standby.Server, cfg standby.Config,
 			primary, primaryFresh, primaryErr, standbyObs, standbyFresh, standbyErr = readHFPURLs(ctx, httpClient, cfg.HFPPrimaryURL, cfg.HFPStandbyURL, maxAge)
 		} else {
 			primary, primaryFresh, primaryErr, standbyObs, standbyFresh, standbyErr = readHFPFiles(cfg.HFPStateDir, time.Now(), maxAge)
+		}
+		if ctx.Err() != nil {
+			return
 		}
 		reportHFPReadError(ctx, hfpLogger, "primary", &hadPrimaryErr, primaryErr)
 		reportHFPReadError(ctx, hfpLogger, "standby", &hadStandbyErr, standbyErr)
@@ -392,12 +430,20 @@ func monitorHFP(ctx context.Context, server *standby.Server, cfg standby.Config,
 				Outcome: logging.OutcomeSuccess,
 				Attrs:   preferredPathAttrs(current),
 			})
-			message := "Independent primary HFP recovery reached its threshold. New requests prefer the primary."
-			if current == hfp.Standby {
+			var message string
+			switch {
+			case current == hfp.Standby:
 				message = "Standby is preferred based on fresh HFP observations. New requests prefer the standby."
+			case cfg.PreemptPrimary:
+				message = "Primary HFP returned healthy with preemption enabled. New requests prefer the primary."
+			case !standbyHealthy:
+				message = "Standby became unhealthy while primary HFP is healthy. New requests prefer the primary."
+			default:
+				message = "Independent primary HFP recovery reached its threshold. New requests prefer the primary."
 			}
 			alerts.emit(report.PreferenceChanged, message)
 		}
+		booster.observeHFP(ctx, server.PreferredLane(), primary, primaryFresh, standbyHealthy)
 		primaryHealthy := primaryFresh && primary.Healthy
 		primaryMissed := primaryFresh && primary.ConsecutiveFailures >= cfg.HFPFailoverAfter
 		standbyMissed := standbyFresh && standbyObs.ConsecutiveFailures >= cfg.HFPFailoverAfter
@@ -497,7 +543,7 @@ func readHFPURLs(
 func applyStandbyEnvDefaults(
 	values map[string]string,
 	seenFlags map[string]bool,
-	listen, primary, fallback, hfpPrimaryURL, hfpStandbyURL *string,
+	listen, httpListen, primary, fallback, hfpPrimaryURL, hfpStandbyURL *string,
 	hedgeReserve *time.Duration,
 	labUncalibrated *bool,
 ) error {
@@ -510,6 +556,9 @@ func applyStandbyEnvDefaults(
 	}
 	if !seenFlags["listen"] {
 		*listen = configuredValue(values, "FAILOVER_LISTEN", *listen)
+	}
+	if !seenFlags["http-listen"] && *httpListen == "" {
+		*httpListen = configuredValue(values, "FAILOVER_HTTP_LISTEN", *httpListen)
 	}
 	if !seenFlags["primary"] && *primary == "" {
 		*primary = configuredValue(values, "FAILOVER_PRIMARY", *primary)
@@ -552,10 +601,15 @@ func configuredValue(values map[string]string, key, fallback string) string {
 	return fallback
 }
 
-func resolveStandbyEndpoints(ctx context.Context, cfg *standby.Config, seenFlags map[string]bool, listenRaw, primaryRaw, standbyRaw string) error {
+func resolveStandbyEndpoints(ctx context.Context, cfg *standby.Config, seenFlags map[string]bool, listenRaw, httpListenRaw, primaryRaw, standbyRaw string) error {
 	var err error
 	if cfg.Listen, err = resolveListenEndpoint(listenRaw); err != nil {
 		return fmt.Errorf("invalid listen address: %w", err)
+	}
+	if strings.TrimSpace(httpListenRaw) != "" {
+		if cfg.HTTPListen, err = resolveListenEndpoint(httpListenRaw); err != nil {
+			return fmt.Errorf("invalid HTTP listen address: %w", err)
+		}
 	}
 	if cfg.PrimaryEnabled {
 		if primaryRaw == "" {

@@ -95,9 +95,13 @@ func run(ctx context.Context, args []string, endpoint string, logger *slog.Logge
 		if err == nil {
 			warnedAt = time.Time{}
 		} else if ctx.Err() == nil && time.Since(warnedAt) >= time.Minute {
-			logging.Emit(ctx, logger, logging.LevelWarn, logging.Record{
+			rec := logging.Record{
 				Action: logging.EventStandbyNotifyDeliveryFailed, Outcome: logging.OutcomeFailure, Err: err, ErrorCode: "E_STANDBY_NOTIFY_DELIVERY",
-			})
+			}
+			if errors.Is(err, report.ErrDiscardedInvalidAlert) {
+				rec.Message = "Standby alert record was invalid and discarded"
+			}
+			logging.Emit(ctx, logger, logging.LevelWarn, rec)
 			warnedAt = time.Now()
 		}
 		select {

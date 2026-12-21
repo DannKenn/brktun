@@ -155,6 +155,10 @@ func (r *Reporter) DeliverPending(ctx context.Context, dir string) error {
 	return errors.Join(failures...)
 }
 
+// ErrDiscardedInvalidAlert indicates a malformed or oversized alert record was
+// permanently removed from the spool and will not be retried.
+var ErrDiscardedInvalidAlert = errors.New("discarded invalid alert record")
+
 func (r *Reporter) deliverKind(ctx context.Context, dir string, kind Kind) error {
 	pending := filepath.Join(dir, string(kind)+".json")
 	inFlight := filepath.Join(dir, string(kind)+".sending.json")
@@ -182,7 +186,7 @@ func (r *Reporter) deliverKind(ctx context.Context, dir string, kind Kind) error
 	}
 	var event Event
 	if len(body) > 8192 || json.Unmarshal(body, &event) != nil || event.Kind != kind || !validEvent(event) {
-		return errors.Join(errors.New("discarded invalid alert record"), os.Remove(inFlight))
+		return errors.Join(ErrDiscardedInvalidAlert, os.Remove(inFlight))
 	}
 	if err := r.post(ctx, event, body); err != nil {
 		return err

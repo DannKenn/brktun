@@ -170,13 +170,24 @@ retryLoop:
 	}
 
 	if perr != nil || (rcode == 2 && hasCanaryEDE(ede, 22)) {
+		if errors.Is(perr, context.Canceled) && c.isStopped() {
+			return
+		}
 		reason := "timeout"
 		errDetail := "kresd EDE 22 (no reachable authority)"
 		if perr != nil {
 			reason = mldsaUncheckedReason(perr)
 			errDetail = perr.Error()
 		}
-		logging.Emit(ctx, c.config.Logger, slog.LevelWarn, logging.Record{
+		c.mu.Lock()
+		repeat := c.mldsaUncheckedLogged
+		c.mldsaUncheckedLogged = true
+		c.mu.Unlock()
+		level := slog.LevelWarn
+		if repeat {
+			level = slog.LevelDebug
+		}
+		logging.Emit(ctx, c.config.Logger, level, logging.Record{
 			Component: logging.ComponentKresd,
 			Action:    logging.EventDNSSECMLDSACanaryUnchecked,
 			Outcome:   logging.OutcomeUnknown,
@@ -196,6 +207,7 @@ retryLoop:
 		res.MLDSAOK = true
 		c.mu.Lock()
 		c.mldsaProven = true
+		c.mldsaUncheckedLogged = false
 		c.mu.Unlock()
 		logging.Emit(ctx, c.config.Logger, slog.LevelInfo, logging.Record{
 			Component: logging.ComponentKresd,
@@ -236,6 +248,9 @@ retryLoop:
 			)},
 		})
 		return
+	}
+	if ede == nil {
+		ede = []int{}
 	}
 	res.MLDSADetail = fmt.Sprintf("closed:rcode=%d:ede=%v", rcode, ede)
 	logging.Emit(ctx, c.config.Logger, slog.LevelWarn, logging.Record{
@@ -412,6 +427,9 @@ func (c *Controller) reconcileLocalDNSProbe(ctx context.Context) {
 	probeCtx, cancel := context.WithTimeout(ctx, dns.CanaryQueryTimeout)
 	defer cancel()
 	err := dns.ProbeDNS(probeCtx, addr, name, 1, false)
+	if errors.Is(err, context.Canceled) && (ctx.Err() != nil || c.isStopped()) {
+		return
+	}
 	c.mu.Lock()
 	wasFailed := c.localProbeFailed
 	c.localProbeFailed = err != nil
@@ -512,7 +530,7 @@ func (c *Controller) emitCanaryTick(ctx context.Context, res dns.DNSSECCanaryRes
 
 // triggerDNSSECCanary runs the DNSSEC canary synchronously when unit-test
 // hooks are installed and asynchronously in production so a slow external
-// ML-DSA authority (e.g. dnstest.dev EDE 22 retries) never stalls Recover().
+// ML-DSA authority (e.g. mldsa44.frankenmodel.com EDE 22 retries) never stalls Recover().
 func (c *Controller) triggerDNSSECCanary(ctx context.Context) []contracts.Event {
 	if c.dnssecCanaryQuery != nil || c.MLDSAProofQuery != nil {
 		return c.reconcileDNSSECCanary(ctx)
@@ -536,33 +554,34 @@ func (c *Controller) triggerDNSSECCanary(ctx context.Context) []contracts.Event 
 			c.canaryRunning = false
 			c.mu.Unlock()
 		}()
-		c.mu.Lock()
-		stopped := c.stopped
-		c.mu.Unlock()
-		if stopped {
-			return
-		}
-		// The events of a background round never reach the controller's
-		// event loop, so this is the only place that can log them.
-		for _, ev := range c.reconcileDNSSECCanary(bgCtx) {
-			if c.config.Logger == nil {
-				continue
-			}
-			if ev.Type == contracts.EventRecovered {
-				logging.Emit(bgCtx, c.config.Logger, contracts.EventLevel(ev), contracts.EventToLogRecord(ev))
-				continue
-			}
-			if ev.Err != nil {
-				logging.Emit(bgCtx, c.config.Logger, slog.LevelWarn, logging.Record{
-					Component: logging.ComponentKresd,
-					Action:    logging.EventDNSSECCanaryFailed,
-					Outcome:   logging.OutcomeFailure,
-					Message:   ev.Detail,
-					Err:       ev.Err,
-					ErrorCode: contracts.CodeDNSSECCanary,
-				})
-			}
-		}
+		c.runDNSSECCanaryBackground(bgCtx)
 	}()
 	return nil
+}
+
+func (c *Controller) runDNSSECCanaryBackground(ctx context.Context) {
+	c.mu.Lock()
+	stopped := c.stopped
+	c.mu.Unlock()
+	if stopped {
+		return
+	}
+	// The events of a background round never reach the controller's
+	// event loop, so this is the only place that can log them.
+	c.logDNSSECCanaryEvents(ctx, c.reconcileDNSSECCanary(ctx))
+}
+
+func (c *Controller) logDNSSECCanaryEvents(ctx context.Context, events []contracts.Event) {
+	for _, ev := range events {
+		if c.config.Logger == nil || c.isStopped() {
+			continue
+		}
+		if ev.Type == contracts.EventRecovered || ev.Type == contracts.EventDNSSECCanaryFailed {
+			logging.Emit(ctx, c.config.Logger, contracts.EventLevel(ev), contracts.EventToLogRecord(ev))
+			continue
+		}
+		if ev.Err != nil {
+			logging.Emit(ctx, c.config.Logger, contracts.EventLevel(ev), contracts.EventToLogRecord(ev))
+		}
+	}
 }

@@ -5,7 +5,7 @@
 curl_probe() {
 	if [ -n "${WARP_IPV4_DISABLE:-}" ] && [ -n "${WARP_IPV6_DISABLE:-}" ]; then
 		printf 'healthcheck: WARP_IPV4_DISABLE and WARP_IPV6_DISABLE cannot both be set\n' >&2
-		return 1
+		return 64
 	fi
 	if [ -n "${WARP_IPV6_DISABLE:-}" ]; then
 		curl -4 "$@"

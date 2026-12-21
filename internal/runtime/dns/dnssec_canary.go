@@ -340,11 +340,12 @@ func canaryOPTEDECodes(rdata []byte) []int {
 }
 
 const (
-	// MLDSAProofName is the public alg-18-only test zone (Cloudflare
-	// dnstest.dev): valid chain, ML-DSA-44 signatures, multi-KB answers
-	// that force TCP. External dependency by design (no local alg-18
-	// traffic exists anywhere); unreachable answers skip, never fail.
-	MLDSAProofName  = "valid.mldsa44.dnstest.dev."
+	// MLDSAProofName is the public alg-18-only test zone
+	// (mldsa44.frankenmodel.com): static valid chain, ML-DSA-44 signatures,
+	// multi-KB answers that force TCP. External dependency by design (no
+	// local alg-18 traffic exists anywhere); unreachable answers skip,
+	// never fail.
+	MLDSAProofName  = "host1.mldsa44.frankenmodel.com."
 	MLDSAProofQtype = uint16(1)
 	// DefaultKresdQueryTimeout is Knot Resolver's internal resolution deadline
 	// (~11s on stalled upstream TCP connections); defined in one place and

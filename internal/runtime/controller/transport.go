@@ -176,6 +176,15 @@ func warpRecoverPhaseDetail(events []contracts.Event, err error, wanAvailable, v
 // recovery tick before publishing ready.
 func (c *Controller) publishWarpRecoverState(ctx context.Context, events []contracts.Event, err error, wanAvailable, verified bool) {
 	phase, detail := warpRecoverPhaseDetail(events, err, wanAvailable, verified)
+	if phase == netpath.TransportPhaseReady {
+		c.mu.Lock()
+		kresdDegraded := c.kresdDegraded
+		c.mu.Unlock()
+		if kresdDegraded {
+			phase = netpath.TransportPhaseDegraded
+			detail = "resolver degraded"
+		}
+	}
 	c.publishState(ctx, phase, c.warpPolicyLabel(), detail)
 }
 
@@ -260,14 +269,21 @@ func (c *Controller) startWireGuardTransport(ctx context.Context) ([]contracts.E
 	})
 	events := []contracts.Event{{Type: contracts.EventEgressPolicyApplied, Detail: "wgonly"}}
 	abort := func(stage string, failure error, extra ...contracts.Event) ([]contracts.Event, error) {
-		c.setNetworkHealth(ctx, netpath.NetworkHealth{
-			Underlay:  netpath.PathNotObservable,
-			Warp:      netpath.PathNotApplicable,
-			WireGuard: netpath.PathUnavailable,
-		})
-		c.publishState(ctx, netpath.TransportPhaseDegraded, netpath.TransportPolicyWGOnly, "startup failed: "+stage)
-		c.abortStartup(ctx)
-		return append(append(events, extra...), contracts.Event{Type: contracts.EventWireGuard, Detail: stage, Err: failure}), failure
+		switch stage {
+		case "gost", "kresd", "stub", "gost-proxy":
+			c.publishState(ctx, netpath.TransportPhaseDegraded, netpath.TransportPolicyWGOnly, "startup failed: "+stage)
+			c.abortStartup(ctx)
+			return append(events, extra...), failure
+		default:
+			c.setNetworkHealth(ctx, netpath.NetworkHealth{
+				Underlay:  netpath.PathNotObservable,
+				Warp:      netpath.PathNotApplicable,
+				WireGuard: netpath.PathUnavailable,
+			})
+			c.publishState(ctx, netpath.TransportPhaseDegraded, netpath.TransportPolicyWGOnly, "startup failed: "+stage)
+			c.abortStartup(ctx)
+			return append(append(events, extra...), contracts.Event{Type: contracts.EventWireGuard, Detail: stage, Err: failure}), failure
+		}
 	}
 	c.publishState(ctx, netpath.TransportPhaseStarting, netpath.TransportPolicyWGOnly, "bringing up wg0")
 	if err := c.config.WireGuard.BringUp(ctx); err != nil {
@@ -297,7 +313,7 @@ func (c *Controller) startWireGuardTransport(ctx context.Context) ([]contracts.E
 	kresdEvents, kresdErr := c.startKresd(ctx)
 	events = append(events, kresdEvents...)
 	if kresdErr != nil {
-		return abort("kresd", fmt.Errorf("start Kresd: %w", kresdErr))
+		return abort("kresd", fmt.Errorf("start %s: %w", c.resolverTitle(), kresdErr))
 	}
 	transitionEvents, transitionErr := c.transitionResolver(ctx)
 	events = append(events, transitionEvents...)
@@ -524,35 +540,20 @@ func (c *Controller) recoverWireGuardTick(ctx context.Context) ([]contracts.Even
 		return nil, fmt.Errorf("recover WireGuard: %w", err)
 	}
 	assessment := c.assessWireGuard(ctx, tun)
+	if ctx.Err() != nil && (assessment.cause == nil || errors.Is(assessment.cause, context.Canceled)) {
+		return nil, fmt.Errorf("recover WireGuard: %w", ctx.Err())
+	}
 	if !wasDegraded && assessment.probeOnly && !c.recordWireGuardProbeFailure(tun.ProbeFailureThreshold) {
 		return c.finishWireGuardReadyTick(ctx, netpath.PathDegraded, nil)
 	}
 	var events []contracts.Event
 	if !assessment.healthy() {
-		events = append(events, c.wireGuardDegradedEvent(wasDegraded, assessment))
+		repairedEvents, done, err := c.handleDegradedWireGuard(ctx, tun, wasDegraded, assessment)
+		if done {
+			return repairedEvents, err
+		}
+		events = repairedEvents
 		wasDegraded = true
-		c.setWireGuardDegraded(true)
-		c.setNetworkHealth(ctx, netpath.NetworkHealth{
-			Underlay:  netpath.PathNotObservable,
-			Warp:      netpath.PathNotApplicable,
-			WireGuard: netpath.PathUnavailable,
-		})
-		c.publishState(ctx, netpath.TransportPhaseDegraded, netpath.TransportPolicyWGOnly, assessment.reason)
-		forceSetconf := assessment.handshakeStale || assessment.reason == "wg0 missing" || assessment.reason == "handshake stale"
-		repairEvents, repaired := c.repairWireGuard(ctx, tun, forceSetconf)
-		events = append(events, repairEvents...)
-		if err := ctx.Err(); err != nil {
-			return events, fmt.Errorf("repair WireGuard: %w", err)
-		}
-		if !repaired {
-			kresdEvents, err := c.reconcileKresd(ctx, false)
-			return append(events, kresdEvents...), err
-		}
-		assessment = c.assessWireGuard(ctx, tun)
-		if !assessment.healthy() {
-			c.publishState(ctx, netpath.TransportPhaseDegraded, netpath.TransportPolicyWGOnly, assessment.reason)
-			return events, nil
-		}
 	}
 	c.mu.Lock()
 	c.wgDegraded = false
@@ -563,6 +564,41 @@ func (c *Controller) recoverWireGuardTick(ctx context.Context) ([]contracts.Even
 		events = append(events, contracts.Event{Type: contracts.EventRecovered, Detail: "wireguard cause=tunnel-restored"})
 	}
 	return c.finishWireGuardReadyTick(ctx, netpath.PathHealthy, events)
+}
+
+func (c *Controller) handleDegradedWireGuard(ctx context.Context, tun netpath.WireGuardTransportConfig, wasDegraded bool, assessment wgAssessment) ([]contracts.Event, bool, error) {
+	if c.isCanceledShutdown(ctx, assessment.cause) {
+		return nil, true, fmt.Errorf("recover WireGuard: %w", assessment.cause)
+	}
+	events := []contracts.Event{c.wireGuardDegradedEvent(wasDegraded, assessment)}
+	c.setWireGuardDegraded(true)
+	c.setNetworkHealth(ctx, netpath.NetworkHealth{
+		Underlay:  netpath.PathNotObservable,
+		Warp:      netpath.PathNotApplicable,
+		WireGuard: netpath.PathUnavailable,
+	})
+	c.publishState(ctx, netpath.TransportPhaseDegraded, netpath.TransportPolicyWGOnly, assessment.reason)
+	forceSetconf := assessment.handshakeStale || assessment.reason == "wg0 missing" || assessment.reason == "handshake stale"
+	repairEvents, repaired := c.repairWireGuard(ctx, tun, forceSetconf)
+	if err := ctx.Err(); err != nil {
+		if c.isCanceledShutdown(ctx, err) {
+			return nil, true, fmt.Errorf("repair WireGuard: %w", err)
+		}
+		return append(events, repairEvents...), true, fmt.Errorf("repair WireGuard: %w", err)
+	}
+	events = append(events, repairEvents...)
+	if !repaired {
+		kresdEvents, err := c.reconcileKresd(ctx, false)
+		return append(events, kresdEvents...), true, err
+	}
+	assessment = c.assessWireGuard(ctx, tun)
+	if !assessment.healthy() {
+		c.publishState(ctx, netpath.TransportPhaseDegraded, netpath.TransportPolicyWGOnly, assessment.reason)
+		return events, true, nil
+	}
+	c.logWireGuardLifted(ctx)
+	events = append(events, contracts.Event{Type: contracts.EventRecoveryObserved, Detail: "wireguard repaired"})
+	return events, false, nil
 }
 
 func (c *Controller) finishWireGuardReadyTick(ctx context.Context, wgHealth netpath.PathHealth, events []contracts.Event) ([]contracts.Event, error) {
@@ -648,9 +684,8 @@ func (c *Controller) repairWireGuard(ctx context.Context, tun netpath.WireGuardT
 	if bringErr != nil {
 		return failed("bring-up", fmt.Errorf("bring up WireGuard interface: %w", bringErr))
 	}
-	c.logWireGuardLifted(ctx)
 	if err := c.wg.WaitHandshake(ctx, tun.HandshakeTimeout); err != nil {
 		return failed("handshake", fmt.Errorf("WireGuard handshake: %w", err))
 	}
-	return []contracts.Event{{Type: contracts.EventRecoveryObserved, Detail: "wireguard repaired"}}, true
+	return nil, true
 }

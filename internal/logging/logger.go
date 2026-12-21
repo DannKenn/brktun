@@ -460,32 +460,67 @@ func isAlreadySnakeCase(s string) bool {
 
 const redactedPlaceholder = "[REDACTED]"
 
-// StripANSI removes CSI ANSI escape sequences (colors/formatting) from s.
+// StripANSI removes ANSI escape sequences (CSI, OSC, 2-byte escapes, and
+// trailing truncated escape prefixes) from s.
 func StripANSI(s string) string {
 	if strings.IndexByte(s, 0x1b) < 0 {
 		return s
 	}
 	var b strings.Builder
 	b.Grow(len(s))
-	i := 0
-	for range len(s) {
-		if i >= len(s) {
-			break
+	for i := 0; i < len(s); {
+		if s[i] != 0x1b {
+			b.WriteByte(s[i])
+			i++
+			continue
 		}
-		if s[i] == 0x1b && i+1 < len(s) && s[i+1] == '[' {
-			j := i + 2
-			for j < len(s) && s[j] >= 0x20 && s[j] <= 0x3f {
-				j++
-			}
-			if j < len(s) && s[j] >= 0x40 && s[j] <= 0x7e {
-				i = j + 1
-				continue
-			}
+		next := skipEscapeSequence(s, i)
+		if next <= i {
+			b.WriteByte(s[i])
+			i++
+			continue
 		}
-		b.WriteByte(s[i])
-		i++
+		i = next
 	}
 	return b.String()
+}
+
+func skipEscapeSequence(s string, start int) int {
+	if start+1 >= len(s) {
+		return start
+	}
+	switch s[start+1] {
+	case '[':
+		j := start + 2
+		for j < len(s) && s[j] >= 0x20 && s[j] <= 0x3f {
+			j++
+		}
+		if j < len(s) && s[j] >= 0x40 && s[j] <= 0x7e {
+			return j + 1
+		}
+		return start
+	case ']':
+		return skipOSCSequence(s, start)
+	case '(', ')', '*', '+', '-', '.', '/':
+		if start+2 < len(s) {
+			return start + 3
+		}
+		return start
+	default:
+		return start + 2
+	}
+}
+
+func skipOSCSequence(s string, escStart int) int {
+	for j := escStart + 2; j < len(s); j++ {
+		if s[j] == 0x07 {
+			return j + 1
+		}
+		if s[j] == 0x1b && j+1 < len(s) && s[j+1] == '\\' {
+			return j + 2
+		}
+	}
+	return escStart
 }
 
 type secretMarker struct {
@@ -593,14 +628,10 @@ func redactURLUserInfo(message string) string {
 	if !strings.Contains(message, "://") || strings.IndexByte(message, '@') < 0 {
 		return message
 	}
-	if parsed, err := url.Parse(message); err == nil && parsed.User != nil {
-		parsed.User = url.User(redactedPlaceholder)
-		return parsed.String()
-	}
 	var b strings.Builder
 	b.Grow(len(message))
 	rest := message
-	for range len(message) {
+	for {
 		schemeIdx := strings.Index(rest, "://")
 		if schemeIdx < 0 {
 			b.WriteString(rest)
@@ -609,6 +640,14 @@ func redactURLUserInfo(message string) string {
 		tokenStart := urlTokenStart(rest, schemeIdx)
 		tokenEnd := schemeIdx + 3
 		for tokenEnd < len(rest) && !isWhitespaceOrQuote(rest[tokenEnd]) {
+			// Stop before an embedded secondary URL inside a query/fragment
+			// (or right after the outer "://") so each URL is redacted
+			// independently. urlTokenStart never reaches back past the outer
+			// "://", so the cut is always at or after schemeIdx+3.
+			if strings.HasPrefix(rest[tokenEnd:], "://") {
+				tokenEnd = urlTokenStart(rest, tokenEnd)
+				break
+			}
 			tokenEnd++
 		}
 		b.WriteString(rest[:tokenStart])

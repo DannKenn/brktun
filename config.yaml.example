@@ -40,6 +40,7 @@ failover:
   # standby_enabled: true
   # Standalone HFP frontend deployment fields (hfp.config.yaml.example):
   # listen: 0.0.0.0:11082
+  # http_listen: 0.0.0.0:18080
   # primary: hot:1080
   # standby: cold:1080
   # primary_hfp_url: http://hot:8081/hfpz

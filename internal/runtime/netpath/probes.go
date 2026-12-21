@@ -255,6 +255,14 @@ func (p UnderlayWANProbe) ProbeUnderlay(ctx context.Context) UnderlayProbeOutcom
 			Detail: targetErr.Error(), Err: errors.Join(errUnderlayNotObservable, targetErr),
 		}
 	}
+	targets = filterUnderlayTargetsByFamily(targets, p.DisableIPv4, p.DisableIPv6)
+	if len(targets) == 0 {
+		err := fmt.Errorf("%w: no underlay targets match enabled IP family", errUnderlayNotObservable)
+		return UnderlayProbeOutcome{
+			RoundID: p.nextRound(), ObservedAt: p.now(), Health: PathNotObservable,
+			Detail: err.Error(), Err: err,
+		}
+	}
 	quorum, quorumErr := p.resolveQuorum(len(targets))
 	if quorumErr != nil {
 		return UnderlayProbeOutcome{
@@ -297,6 +305,28 @@ func (p UnderlayWANProbe) ProbeUnderlay(ctx context.Context) UnderlayProbeOutcom
 		Results: results, Detail: fmt.Sprintf("underlay quorum %d/%d missed: %v", successes, len(targets), firstErr),
 		Err: firstErr,
 	}
+}
+
+func filterUnderlayTargetsByFamily(targets []string, disableIPv4, disableIPv6 bool) []string {
+	if !disableIPv4 && !disableIPv6 {
+		return targets
+	}
+	filtered := make([]string, 0, len(targets))
+	for _, entry := range targets {
+		ap, err := netip.ParseAddrPort(entry)
+		if err != nil {
+			continue
+		}
+		is4 := ap.Addr().Is4()
+		if is4 && disableIPv4 {
+			continue
+		}
+		if !is4 && disableIPv6 {
+			continue
+		}
+		filtered = append(filtered, entry)
+	}
+	return filtered
 }
 
 func validateUnderlayTargets(raw []string) ([]string, error) {
@@ -912,7 +942,11 @@ func (p HTTPTraceProbe) Probe(ctx context.Context) (contracts.ProbeResult, error
 	defer cancel()
 	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, p.URL, nil)
 	if err != nil {
-		return contracts.ProbeResult{Status: health.Unknown}, fmt.Errorf("create WARP probe request: %w", err)
+		label := "WARP"
+		if p.StatusOnly {
+			label = "HTTP"
+		}
+		return contracts.ProbeResult{Status: health.Unknown}, fmt.Errorf("create %s probe request: %w", label, err)
 	}
 	resp, err := client.Do(req)
 	if err != nil {
@@ -921,7 +955,11 @@ func (p HTTPTraceProbe) Probe(ctx context.Context) (contracts.ProbeResult, error
 	}
 	closeBody := func() error { return resp.Body.Close() }
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		statusErr := fmt.Errorf("trace HTTP status %d", resp.StatusCode)
+		label := "trace"
+		if p.StatusOnly {
+			label = "data-plane probe"
+		}
+		statusErr := fmt.Errorf("%s HTTP status %d", label, resp.StatusCode)
 		return contracts.ProbeResult{Status: health.Unavailable, Detail: statusErr.Error()}, errors.Join(statusErr, closeBody())
 	}
 	if p.StatusOnly {
@@ -954,7 +992,11 @@ func probeRequestError(err error, statusOnly bool) error {
 	if err == nil {
 		return nil
 	}
-	return fmt.Errorf("WARP probe request: %w", contracts.ProbeRequestError(err, statusOnly))
+	label := "WARP"
+	if statusOnly {
+		label = "HTTP"
+	}
+	return fmt.Errorf("%s probe request: %w", label, contracts.ProbeRequestError(err, statusOnly))
 }
 
 type ReadinessLayers struct {

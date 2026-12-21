@@ -50,37 +50,39 @@ type ProbeConfig struct {
 }
 
 type Config struct {
-	Probe                  ProbeConfig
-	Listen                 netip.AddrPort
-	Primary                netip.AddrPort
-	Standby                netip.AddrPort
-	PrimaryEnabled         bool
-	StandbyEnabled         bool
-	PreemptPrimary         bool
-	HedgeMin               time.Duration
-	HedgeMax               time.Duration
-	HedgeInitial           time.Duration
-	HedgeAttemptReserve    time.Duration
-	HedgeSampleMaxAge      time.Duration
-	SetupTimeout           time.Duration
-	MaxSessions            int
-	TimeZone               string
-	PeakWindow             string
-	QuietPrimaryTiming     Timing
-	QuietStandbyTiming     Timing
-	PeakPrimaryTiming      Timing
-	PeakStandbyTiming      Timing
-	HFPStateDir            string
-	HFPFailoverAfter       uint32
-	HFPFailbackAfter       uint32
-	HFPPollInterval        time.Duration
-	HFPMissedTolerance     uint32
-	HFPObservationInterval time.Duration
-	RecoveryThreshold      int
-	RecoveryWindow         time.Duration
-	EventDir               string
-	HFPPrimaryURL          string
-	HFPStandbyURL          string
+	Probe                    ProbeConfig
+	Listen                   netip.AddrPort
+	HTTPListen               netip.AddrPort
+	Primary                  netip.AddrPort
+	Standby                  netip.AddrPort
+	PrimaryEnabled           bool
+	StandbyEnabled           bool
+	PreemptPrimary           bool
+	HedgeMin                 time.Duration
+	HedgeMax                 time.Duration
+	HedgeInitial             time.Duration
+	HedgeAttemptReserve      time.Duration
+	HedgeSampleMaxAge        time.Duration
+	SetupTimeout             time.Duration
+	MaxSessions              int
+	TimeZone                 string
+	PeakWindow               string
+	QuietPrimaryTiming       Timing
+	QuietStandbyTiming       Timing
+	PeakPrimaryTiming        Timing
+	PeakStandbyTiming        Timing
+	HFPStateDir              string
+	HFPFailoverAfter         uint32
+	HFPFailbackAfter         uint32
+	HFPPollInterval          time.Duration
+	HFPMissedTolerance       uint32
+	HFPObservationInterval   time.Duration
+	DualPhaseStabilizeWindow time.Duration
+	RecoveryThreshold        int
+	RecoveryWindow           time.Duration
+	EventDir                 string
+	HFPPrimaryURL            string
+	HFPStandbyURL            string
 	// PrimaryEndpoint and StandbyEndpoint preserve configured host:port values
 	// for periodic hostname re-resolution.
 	PrimaryEndpoint string
@@ -89,24 +91,25 @@ type Config struct {
 
 func DefaultConfig() Config {
 	return Config{
-		Listen:                 netip.MustParseAddrPort("127.0.0.1:1080"),
-		PrimaryEnabled:         true,
-		StandbyEnabled:         true,
-		HedgeMin:               defaultHedgeMin,
-		HedgeMax:               defaultHedgeMax,
-		HedgeInitial:           defaultHedgeInitial,
-		HedgeAttemptReserve:    defaultHedgeAttemptReserve,
-		HedgeSampleMaxAge:      defaultHedgeSampleMaxAge,
-		SetupTimeout:           defaultSetupTimeout,
-		MaxSessions:            defaultMaxSessions,
-		TimeZone:               "Europe/Istanbul",
-		HFPFailoverAfter:       3,
-		HFPFailbackAfter:       4,
-		HFPPollInterval:        50 * time.Millisecond,
-		HFPMissedTolerance:     3,
-		HFPObservationInterval: 300 * time.Millisecond,
-		RecoveryThreshold:      3,
-		RecoveryWindow:         30 * time.Second,
+		Listen:                   netip.MustParseAddrPort("127.0.0.1:1080"),
+		PrimaryEnabled:           true,
+		StandbyEnabled:           true,
+		HedgeMin:                 defaultHedgeMin,
+		HedgeMax:                 defaultHedgeMax,
+		HedgeInitial:             defaultHedgeInitial,
+		HedgeAttemptReserve:      defaultHedgeAttemptReserve,
+		HedgeSampleMaxAge:        defaultHedgeSampleMaxAge,
+		SetupTimeout:             defaultSetupTimeout,
+		MaxSessions:              defaultMaxSessions,
+		TimeZone:                 "Europe/Istanbul",
+		HFPFailoverAfter:         3,
+		HFPFailbackAfter:         4,
+		HFPPollInterval:          50 * time.Millisecond,
+		HFPMissedTolerance:       3,
+		HFPObservationInterval:   300 * time.Millisecond,
+		DualPhaseStabilizeWindow: 5 * time.Second,
+		RecoveryThreshold:        3,
+		RecoveryWindow:           30 * time.Second,
 		Probe: ProbeConfig{
 			Interval:         15 * time.Second,
 			Timeout:          2 * time.Second,
@@ -207,6 +210,14 @@ func (c Config) validateEndpoints() error {
 	if !validListenEndpoint(c.Listen) {
 		return errors.New("listen address must be a valid address-port pair")
 	}
+	if c.HTTPListen.IsValid() {
+		if !validListenEndpoint(c.HTTPListen) {
+			return errors.New("HTTP listen address must be a valid address-port pair")
+		}
+		if c.HTTPListen == c.Listen {
+			return errors.New("HTTP listen address must differ from SOCKS listen address")
+		}
+	}
 	if c.PrimaryEnabled && !validEndpoint(c.Primary) {
 		return errors.New("enabled primary must be a specified numeric address-port pair")
 	}
@@ -231,6 +242,9 @@ func (c Config) validateTimings() error {
 	}
 	if c.HedgeAttemptReserve < 0 || c.HedgeSampleMaxAge <= 0 || c.SetupTimeout <= 0 {
 		return errors.New("hedge reserve and sample age must be nonnegative and setup timeout positive")
+	}
+	if c.DualPhaseStabilizeWindow < 0 {
+		return errors.New("dual-phase stabilize window must be nonnegative")
 	}
 	available := c.SetupTimeout - failureReplyBudget(c.SetupTimeout)
 	if c.HedgeAttemptReserve >= available || c.HedgeMax >= available {
@@ -258,6 +272,8 @@ type Server struct {
 	primaryLatency laneLatency
 	standbyLatency laneLatency
 	preferred      atomic.Uint32
+	dualPhase      atomic.Bool
+	primarySag     chan struct{}
 	peakStart      time.Duration
 	peakEnd        time.Duration
 	location       *time.Location
@@ -279,6 +295,7 @@ func New(c Config) (*Server, error) {
 	s := &Server{cfg: c, dial: dialBackend, sem: make(chan struct{}, c.MaxSessions), location: loc}
 	s.SetEndpoints(c.Primary, c.Standby)
 	if c.PrimaryEnabled && c.StandbyEnabled {
+		s.primarySag = make(chan struct{}, 1)
 		s.metrics.cluster, err = report.NewCluster(c.RecoveryThreshold, c.RecoveryWindow)
 		if err != nil {
 			return nil, fmt.Errorf("configure standby recovery cluster: %w", err)
@@ -374,8 +391,38 @@ func (s *Server) SetPreferredLane(lane hfp.Lane) {
 	}
 }
 
+// DualPhase reports whether dual-phase parallel boost is engaged for primary requests.
+func (s *Server) DualPhase() bool {
+	return s.dualPhase.Load()
+}
+
+// SetDualPhase toggles dual-phase parallel boost (delay=0) when primary is preferred.
+func (s *Server) SetDualPhase(active bool) {
+	s.dualPhase.Store(active)
+}
+
+// PrimarySagSignals returns a channel signaled non-blockingly when live traffic
+// observes a primary stall/rescue or primary backend transport failure.
+func (s *Server) PrimarySagSignals() <-chan struct{} {
+	return s.primarySag
+}
+
+func (s *Server) notifyPrimarySag() {
+	if s.primarySag == nil {
+		return
+	}
+	select {
+	case s.primarySag <- struct{}{}:
+	default:
+	}
+}
+
 // Serve owns the supplied listener and waits for all admitted sessions on return.
 func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
+	return s.serveListener(ctx, ln, s.serveConn)
+}
+
+func (s *Server) serveListener(ctx context.Context, ln net.Listener, handle func(context.Context, net.Conn, time.Time)) error {
 	serveCtx, cancel := context.WithCancel(ctx)
 	stopClose := context.AfterFunc(serveCtx, func() { closeBestEffort(ln) })
 	var wg sync.WaitGroup
@@ -401,7 +448,7 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 			go func() {
 				defer wg.Done()
 				defer func() { <-s.sem; closeBestEffort(conn) }()
-				s.serveConn(serveCtx, conn, acceptedAt)
+				handle(serveCtx, conn, acceptedAt)
 			}()
 		default:
 			closeBestEffort(conn)
@@ -410,11 +457,28 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 }
 
 func (s *Server) ListenAndServe(ctx context.Context) error {
-	ln, err := new(net.ListenConfig).Listen(ctx, "tcp", s.cfg.Listen.String())
+	var lc net.ListenConfig
+	socksLn, err := lc.Listen(ctx, "tcp", s.cfg.Listen.String())
 	if err != nil {
 		return fmt.Errorf("listen %s: %w", s.cfg.Listen, err)
 	}
-	return s.Serve(ctx, ln)
+	if !s.cfg.HTTPListen.IsValid() {
+		return s.Serve(ctx, socksLn)
+	}
+	httpLn, err := lc.Listen(ctx, "tcp", s.cfg.HTTPListen.String())
+	if err != nil {
+		closeBestEffort(socksLn)
+		return fmt.Errorf("listen HTTP proxy %s: %w", s.cfg.HTTPListen, err)
+	}
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	errCh := make(chan error, 2)
+	go func() { errCh <- s.Serve(runCtx, socksLn) }()
+	go func() { errCh <- s.ServeHTTPProxy(runCtx, httpLn) }()
+	firstErr := <-errCh
+	cancel()
+	secondErr := <-errCh
+	return errors.Join(firstErr, secondErr)
 }
 
 type attemptPlan struct {
@@ -427,6 +491,8 @@ type attemptPlan struct {
 	delay          time.Duration
 	reserve        time.Duration
 	hasSecond      bool
+	firstPrimary   bool
+	dualPhase      bool
 }
 
 func (s *Server) SetEndpoints(primary, standby netip.AddrPort) {
@@ -494,12 +560,21 @@ func (s *Server) plan(now time.Time) attemptPlan {
 	if peak {
 		firstGroup, secondGroup = firstGroup+2, secondGroup+2
 	}
-	p := attemptPlan{firstEndpoint: firstEndpoint, firstLatency: firstWindow, firstGroup: firstGroup}
+	p := attemptPlan{
+		firstEndpoint: firstEndpoint,
+		firstLatency:  firstWindow,
+		firstGroup:    firstGroup,
+		firstPrimary:  firstPrimary,
+	}
 	if s.cfg.PrimaryEnabled && s.cfg.StandbyEnabled {
 		p.secondGroup = secondGroup
 		p.hasSecond = true
 		p.secondEndpoint, p.secondLatency = secondEndpoint, secondWindow
 		p.delay = firstWindow.current(now)
+		if firstPrimary && s.dualPhase.Load() {
+			p.delay = 0
+			p.dualPhase = true
+		}
 		p.reserve = timingReserve(secondTiming, s.cfg.HedgeAttemptReserve)
 	}
 	return p
@@ -626,8 +701,10 @@ func (s *Server) race(ctx context.Context, cancel context.CancelFunc, dialDeadli
 		s.recordAttemptOutcome(result)
 		outstanding--
 		if accepted, ok := s.acceptAttempt(ctx, dialDeadline, result); ok {
+			s.observePrimarySag(plan, result, true)
 			return accepted
 		}
+		s.observePrimarySag(plan, result, false)
 		if result.denied {
 			// An explicit backend authorization denial is not a transport
 			// failure: do not use failover to circumvent policy.
@@ -653,6 +730,19 @@ func (s *Server) raceSingle(ctx context.Context, cancel context.CancelFunc, dial
 		return result
 	}
 	return attemptResult{}
+}
+
+func (s *Server) observePrimarySag(plan attemptPlan, result attemptResult, accepted bool) {
+	if !plan.firstPrimary {
+		return
+	}
+	if accepted && result.alternate && !plan.dualPhase {
+		s.notifyPrimarySag()
+		return
+	}
+	if !accepted && !result.alternate && !result.canceled && !result.denied {
+		s.notifyPrimarySag()
+	}
 }
 
 func (s *Server) acceptAttempt(ctx context.Context, dialDeadline time.Time, result attemptResult) (attemptResult, bool) {

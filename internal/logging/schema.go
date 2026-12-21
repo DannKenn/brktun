@@ -27,6 +27,7 @@ const (
 	ComponentGost          Component = "gost"
 	ComponentHev           Component = "hev"
 	ComponentHFP           Component = "hfp"
+	ComponentStandby       Component = "standby"
 	ComponentStandbyNotify Component = "standby_notify"
 	ComponentDBus          Component = "dbus"
 	ComponentLogging       Component = "logging"
@@ -44,6 +45,7 @@ var validComponents = map[Component]struct{}{
 	ComponentGost:          {},
 	ComponentHev:           {},
 	ComponentHFP:           {},
+	ComponentStandby:       {},
 	ComponentStandbyNotify: {},
 	ComponentDBus:          {},
 	ComponentLogging:       {},

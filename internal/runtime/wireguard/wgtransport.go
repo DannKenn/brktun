@@ -186,17 +186,28 @@ func (w WGIfaceBringer) PrepareTransport(ctx context.Context) (WGTransportPlan, 
 	}
 	plan := conf.plan(dev)
 	if conf.dnsIgnored && (!w.StubOwnsDNS || len(conf.dnsServers) == 0) {
-		plan.Warnings = append(plan.Warnings, "DNS directive ignored: kresd owns DNS resolution")
+		owner := w.effectiveDNSOwner()
+		plan.Warnings = append(plan.Warnings, "DNS directive ignored: "+owner+" owns DNS resolution")
 		if w.Logger != nil && wgDNSWarned.CompareAndSwap(false, true) {
 			logging.Emit(ctx, w.Logger, slog.LevelWarn, logging.Record{
 				Component: logging.ComponentWireGuard,
 				Action:    logging.EventWireGuardDNSIgnored,
-				Message:   "WireGuard DNS directive ignored; kresd owns DNS resolution",
+				Message:   "WireGuard DNS directive ignored; " + owner + " owns DNS resolution",
 				Attrs:     []slog.Attr{slog.Group("interface", slog.String("name", wgInterfaceName))},
 			})
 		}
 	}
 	return plan, nil
+}
+
+func (w WGIfaceBringer) effectiveDNSOwner() string {
+	if w.DNSOwnerName != "" {
+		return w.DNSOwnerName
+	}
+	if w.StubOwnsDNS {
+		return "stub"
+	}
+	return "kresd"
 }
 
 func (c wgTransportConf) plan(dev string) WGTransportPlan {
@@ -689,7 +700,6 @@ func (w WGIfaceBringer) runWGCommandQuiet(ctx context.Context, args ...string) e
 		Args:      args,
 		Env:       w.Env,
 		Component: "wireguard",
-		Logger:    w.Logger,
 	}, 10*time.Second)
 	if err != nil {
 		return fmt.Errorf("run WireGuard command: %w", err)

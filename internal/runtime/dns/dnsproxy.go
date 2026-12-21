@@ -549,8 +549,26 @@ func ProbeDoHUpstream(ctx context.Context, client *http.Client, endpointURL, qna
 	if err != nil {
 		return fmt.Errorf("read DoH response from %s: %w", endpointURL, err)
 	}
-	if err := validateDNSResponse(packet, body, allowNXDomain); err != nil {
+	if err := validateDoHDNSResponse(packet, body, allowNXDomain); err != nil {
 		return fmt.Errorf("%w from %s: %w", errInvalidDoHDNSResponse, endpointURL, err)
+	}
+	return nil
+}
+
+func validateDoHDNSResponse(query, response []byte, allowNXDomain bool) error {
+	if len(response) < 12 || len(query) < 2 || response[0] != query[0] || response[1] != query[1] {
+		return errors.New("invalid DoH DNS response identity")
+	}
+	flags := uint16(response[2])<<8 | uint16(response[3])
+	if flags&0x8000 == 0 {
+		return errors.New("DoH DNS response is not a response")
+	}
+	rcode := flags & 0x000f
+	if rcode == 3 && allowNXDomain {
+		return nil
+	}
+	if rcode != 0 {
+		return fmt.Errorf("DoH DNS response rcode %d", rcode)
 	}
 	return nil
 }

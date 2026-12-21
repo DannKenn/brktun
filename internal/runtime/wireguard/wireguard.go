@@ -68,6 +68,9 @@ type WGIfaceBringer struct {
 	// entries when kresd and dnsproxy are disabled, suppressing the ignored
 	// directive warning.
 	StubOwnsDNS bool
+	// DNSOwnerName names the resolver owning DNS when StubOwnsDNS is false
+	// (e.g. "kresd" or "dnsproxy"). Defaults to "kresd" (or "stub").
+	DNSOwnerName string
 	// RuntimeDir overrides where staged copies live ("" = /run/wg for
 	// transport mode, the historical derivation otherwise). Tests only.
 	RuntimeDir string
@@ -478,8 +481,10 @@ func triggerWireGuardHandshakeConn(conn net.Conn) (err error) {
 }
 
 func (w WGIfaceBringer) cleanupAfterBringUpFailure(ctx context.Context, original error) error {
-	if cleanupErr := w.runWGCommand(ctx, "/usr/sbin/ip", "link", "del", "wg0"); cleanupErr != nil && w.Logger != nil {
-		logging.Emit(ctx, w.Logger, slog.LevelError, logging.Record{
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if cleanupErr := w.runWGCommand(cleanupCtx, "/usr/sbin/ip", "link", "del", "wg0"); cleanupErr != nil && w.Logger != nil {
+		logging.Emit(cleanupCtx, w.Logger, slog.LevelError, logging.Record{
 			Component: logging.ComponentWireGuard,
 			Action:    logging.EventWireGuardCleanupFailed,
 			Outcome:   logging.OutcomeFailure,

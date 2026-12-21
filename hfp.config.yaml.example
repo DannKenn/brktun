@@ -14,6 +14,8 @@ failover:
   standby_enabled: true
   preempt_primary: false
   listen: 0.0.0.0:11082
+  # Optional separate HTTP/HTTPS proxy listener (translated to SOCKS5 backends).
+  # http_listen: 0.0.0.0:18080
   primary: hot:1080
   standby: cold:1080
   primary_hfp_url: http://hot:8081/hfpz

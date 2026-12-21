@@ -17,6 +17,7 @@ import (
 	"net/netip"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/dannkenn/brktun/internal/config"
@@ -161,6 +162,7 @@ type readinessServer struct {
 	lastObservation time.Time
 	ready           bool
 	failures        int
+	everReady       bool
 	closed          bool
 	stopping        <-chan struct{}
 	cancel          context.CancelFunc
@@ -281,8 +283,15 @@ func (r *readinessServer) serveHFP(w http.ResponseWriter, req *http.Request) {
 	}
 }
 
+func (r *readinessServer) responseWriteLevel(ctx context.Context, err error) slog.Level {
+	if ctx.Err() != nil || errors.Is(err, net.ErrClosed) || errors.Is(err, syscall.EPIPE) || errors.Is(err, syscall.ECONNRESET) {
+		return slog.LevelDebug
+	}
+	return slog.LevelWarn
+}
+
 func (r *readinessServer) logHFPResponseError(ctx context.Context, path, message string, err error) {
-	logging.Emit(ctx, r.logger, slog.LevelWarn, logging.Record{
+	logging.Emit(ctx, r.logger, r.responseWriteLevel(ctx, err), logging.Record{
 		Component: logging.ComponentGateway,
 		Action:    logging.EventReadinessResponseFailed,
 		Outcome:   logging.OutcomeFailure,
@@ -468,7 +477,7 @@ func (r *readinessServer) serveStatus(w http.ResponseWriter, req *http.Request) 
 		return
 	}
 	if err := json.NewEncoder(w).Encode(payload); err != nil {
-		logging.Emit(req.Context(), r.logger, slog.LevelWarn, logging.Record{
+		logging.Emit(req.Context(), r.logger, r.responseWriteLevel(req.Context(), err), logging.Record{
 			Component: logging.ComponentGateway,
 			Action:    logging.EventReadinessResponseFailed,
 			Outcome:   logging.OutcomeFailure,
@@ -503,11 +512,11 @@ func (r *readinessServer) serveLiveness(w http.ResponseWriter, req *http.Request
 		return
 	}
 	if _, err := io.WriteString(w, "alive\n"); err != nil {
-		logging.Emit(req.Context(), r.logger, slog.LevelWarn, logging.Record{
+		logging.Emit(req.Context(), r.logger, r.responseWriteLevel(req.Context(), err), logging.Record{
 			Component: logging.ComponentGateway,
 			Action:    logging.EventReadinessResponseFailed,
 			Outcome:   logging.OutcomeFailure,
-			Message:   "Failed to write readiness HTTP response",
+			Message:   "Failed to write liveness HTTP response",
 			Err:       err,
 			Attrs:     []slog.Attr{slog.Group(logKeyHTTP, slog.String(logKeyPath, req.URL.Path))},
 		})
@@ -540,7 +549,7 @@ func (r *readinessServer) serveReadiness(w http.ResponseWriter, req *http.Reques
 		return
 	}
 	if _, err := fmt.Fprintf(w, "ready %s\n", token); err != nil {
-		logging.Emit(req.Context(), r.logger, slog.LevelWarn, logging.Record{
+		logging.Emit(req.Context(), r.logger, r.responseWriteLevel(req.Context(), err), logging.Record{
 			Component: logging.ComponentGateway,
 			Action:    logging.EventReadinessResponseFailed,
 			Outcome:   logging.OutcomeFailure,
@@ -591,7 +600,7 @@ func (r *readinessServer) serveDeep(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	if _, writeErr := fmt.Fprintf(w, "ready %s\n", token); writeErr != nil {
-		logging.Emit(req.Context(), r.logger, slog.LevelWarn, logging.Record{
+		logging.Emit(req.Context(), r.logger, r.responseWriteLevel(req.Context(), writeErr), logging.Record{
 			Component: logging.ComponentGateway,
 			Action:    logging.EventReadinessResponseFailed,
 			Outcome:   logging.OutcomeFailure,
@@ -640,9 +649,11 @@ func (r *readinessServer) observe(ctx context.Context) {
 	r.mu.Lock()
 	previousFailures := r.failures
 	wasReady := r.ready
+	wasEverReady := r.everReady
 	r.lastObservation = r.now()
 	if valid {
 		r.ready = true
+		r.everReady = true
 		r.failures = 0
 	} else {
 		r.failures++
@@ -658,7 +669,7 @@ func (r *readinessServer) observe(ctx context.Context) {
 	}
 	switch {
 	case valid:
-		if previousFailures > 0 {
+		if previousFailures > 0 && wasEverReady {
 			logging.Emit(ctx, r.logger, slog.LevelInfo, logging.Record{
 				Component: logging.ComponentGateway,
 				Action:    logging.EventReadinessRecovered,
@@ -669,6 +680,8 @@ func (r *readinessServer) observe(ctx context.Context) {
 					slog.Int(logKeyPreviousFailures, previousFailures))},
 			})
 		}
+	case errors.Is(probeErr, errTransportDisabled):
+		return
 	case wasReady && !ready:
 		logging.Emit(ctx, r.logger, slog.LevelWarn, logging.Record{
 			Component: logging.ComponentGateway,

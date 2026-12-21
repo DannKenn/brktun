@@ -14,6 +14,9 @@ trace=$(curl_probe --fail --silent --show-error --max-time 5 --connect-timeout 3
 	--noproxy '' --proxy "${proxy_url}" "${trace_url}")
 probe_rc=$?
 set -e
+if [ "${probe_rc}" -eq 64 ]; then
+	exit 1
+fi
 if [ "${probe_rc}" -ne 0 ]; then
 	printf 'healthcheck: GOST proxied WARP trace request failed (%s)\n' "${trace_url}" >&2
 	exit 1

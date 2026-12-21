@@ -8,20 +8,24 @@ import (
 
 	"github.com/dannkenn/brktun/internal/logging"
 	"github.com/dannkenn/brktun/internal/standby"
+	"github.com/dannkenn/brktun/internal/standby/hfp"
 	"github.com/dannkenn/brktun/internal/standby/report"
 )
 
 const (
-	logKeyBackend              = "backend"
+	logKeyBackends             = "backends"
 	logKeyBuckets              = "buckets"
 	logKeyCalibrationRevision  = "calibration_revision"
 	logKeyConsecutiveFailures  = "consecutive_failures"
 	logKeyConsecutiveSuccesses = "consecutive_successes"
 	logKeyDetail               = "detail"
 	logKeyDropped              = "dropped"
+	logKeyDualPhase            = "dual_phase"
 	logKeyFailed               = "failed"
+	logKeyFluctuationCount     = "fluctuation_count"
 	logKeyHealthy              = "healthy"
 	logKeyHFPHealthy           = "hfp_healthy"
+	logKeyHTTPListen           = "http_listen"
 	logKeyKind                 = "kind"
 	logKeyLane                 = "lane"
 	logKeyListen               = "listen"
@@ -30,6 +34,7 @@ const (
 	logKeyPreferredPath        = "preferred_path"
 	logKeyProbeHealthy         = "probe_healthy"
 	logKeyProfile              = "profile"
+	logKeyReason               = "reason"
 	logKeyRecovered            = "recovered"
 	logKeyRecoveryClusters     = "recovery_clusters"
 	logKeySucceeded            = "succeeded"
@@ -75,6 +80,25 @@ func monitorTelemetry(ctx context.Context, server *standby.Server, e *events) {
 	monitorTelemetryEvery(ctx, server, e, time.Second, time.Minute)
 }
 
+func emitConnectCounters(ctx context.Context, logger *slog.Logger, preferred hfp.Lane, recovered, clusters uint64, connectTotals [4]standby.ConnectTotals) {
+	backendAttrs := make([]slog.Attr, 0, len(connectTotals))
+	for _, total := range connectTotals {
+		backendAttrs = append(backendAttrs, slog.Group(total.Lane+"_"+total.Profile,
+			slog.String(logKeyLane, total.Lane),
+			slog.String(logKeyProfile, total.Profile),
+			slog.Uint64(logKeySucceeded, total.Succeeded),
+			slog.Uint64(logKeyFailed, total.Failed)))
+	}
+	attrs := append(preferredPathAttrs(preferred),
+		slog.Uint64(logKeyRecovered, recovered),
+		slog.Uint64(logKeyRecoveryClusters, clusters),
+		slog.Attr{Key: logKeyBackends, Value: slog.GroupValue(backendAttrs...)})
+	logging.Emit(ctx, logger, logging.LevelInfo, logging.Record{
+		Action: logging.EventStandbyConnectCounters,
+		Attrs:  attrs,
+	})
+}
+
 func monitorTelemetryEvery(ctx context.Context, server *standby.Server, e *events, alertInterval, histogramInterval time.Duration) {
 	alerts := time.NewTicker(alertInterval)
 	defer alerts.Stop()
@@ -91,18 +115,7 @@ func monitorTelemetryEvery(ctx context.Context, server *standby.Server, e *event
 			connectTotals := server.ConnectAttemptTotals()
 			connectChanged := connectTotals != lastConnectTotals
 			if recovered != lastRecovered || clusters != lastClusters || connectChanged {
-				attrs := append(preferredPathAttrs(server.PreferredLane()),
-					slog.Uint64(logKeyRecovered, recovered), slog.Uint64(logKeyRecoveryClusters, clusters))
-				for _, total := range connectTotals {
-					attrs = append(attrs, slog.Group(logKeyBackend, slog.String(logKeyLane, total.Lane),
-						slog.String(logKeyProfile, total.Profile),
-						slog.Uint64(logKeySucceeded, total.Succeeded),
-						slog.Uint64(logKeyFailed, total.Failed)))
-				}
-				logging.Emit(ctx, e.logger, logging.LevelInfo, logging.Record{
-					Action: logging.EventStandbyConnectCounters,
-					Attrs:  attrs,
-				})
+				emitConnectCounters(ctx, e.logger, server.PreferredLane(), recovered, clusters, connectTotals)
 			}
 			if clusters > lastClusters {
 				e.emit(report.ConnectRecoveryCluster, "Several new SOCKS connections needed the alternate lane. This request-level signal did not change HFP preference.")

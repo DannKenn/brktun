@@ -168,10 +168,16 @@ func InspectCloudflareWarpPolicyWithQuorum(ctx context.Context, cfg EgressPolicy
 	inspectCfg.Logger = nil
 	stdout, stderr, exit, err := runNftCommand(ctx, inspectCfg, "warp-policy-inspect", "-j", "list", "table", cloudflareWarpTableFamily, cloudflareWarpTableName)
 	if err != nil {
+		if ctx.Err() != nil || errors.Is(err, context.Canceled) {
+			return DirectEgressUnknown, "nft inspect canceled", err
+		}
 		emitWarpPolicyInspectLog(ctx, cfg.Logger, logging.LevelWarn, logging.OutcomeFailure, "WARP policy inspection command failed", DirectEgressUnknown, false, quorum, "nft command failed", err)
 		return DirectEgressUnknown, "nft command failed", err
 	}
 	if exit.Class != supervisor.ExitCode || exit.Code != 0 {
+		if ctx.Err() != nil || exit.Class == supervisor.ExitCanceled || errors.Is(exit.Err, context.Canceled) {
+			return DirectEgressUnknown, "nft inspect canceled", context.Canceled
+		}
 		combined := stderr + "\n" + stdout
 		if exit.Class == supervisor.ExitCode && isNftTableMissingError(combined) {
 			const absentDetail = "inet cloudflare-warp table absent"

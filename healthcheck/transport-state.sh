@@ -66,6 +66,8 @@ if isinstance(updated, bool) or not isinstance(updated, int):
     unhealthy("updated_unix missing")
 age = int(time.time()) - updated
 limit = int(max_age)
-if age > limit or age < -limit:
+if age > limit:
     unhealthy("stale (%ds old, limit %ds)" % (age, limit))
+if age < -limit:
+    unhealthy("stale: future timestamp (%ds ahead, limit %ds)" % (-age, limit))
 PY

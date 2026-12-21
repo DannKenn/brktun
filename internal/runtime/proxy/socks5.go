@@ -72,19 +72,9 @@ func (p ProxyDataPlaneProbe) Probe(ctx context.Context) (contracts.ProbeResult, 
 	if p.MaxBodySize <= 0 {
 		p.MaxBodySize = 64 * 1024
 	}
-	address := p.Address
-	if strings.HasPrefix(address, ":") || strings.HasPrefix(address, "0.0.0.0:") {
-		_, port, err := net.SplitHostPort(address)
-		if err != nil {
-			return contracts.ProbeResult{Status: health.Unknown}, fmt.Errorf("parse proxy listener address: %w", err)
-		}
-		address = net.JoinHostPort("127.0.0.1", port)
-	} else if strings.HasPrefix(address, "[::]:") {
-		_, port, err := net.SplitHostPort(address)
-		if err != nil {
-			return contracts.ProbeResult{Status: health.Unknown}, fmt.Errorf("parse proxy listener address: %w", err)
-		}
-		address = net.JoinHostPort("::1", port)
+	address, rewrittenLoopback, err := normalizeProxyListenerAddress(p.Address, p.DisableIPv4, p.DisableIPv6)
+	if err != nil {
+		return contracts.ProbeResult{Status: health.Unknown}, err
 	}
 	client := p.Client
 	if client == nil {
@@ -93,6 +83,9 @@ func (p ProxyDataPlaneProbe) Probe(ctx context.Context) (contracts.ProbeResult, 
 	proxyClient := *client
 	proxyTransport := &http.Transport{DisableKeepAlives: true}
 	network := contracts.ProbeNetworkFor(p.DisableIPv4, p.DisableIPv6)
+	if rewrittenLoopback {
+		network = compatibleLoopbackNetwork(network, address)
+	}
 	if p.Protocol == "socks5" {
 		proxyAddr := address
 		proxyTransport.DialContext = func(dialCtx context.Context, _, target string) (net.Conn, error) {
@@ -124,7 +117,11 @@ func (p ProxyDataPlaneProbe) Probe(ctx context.Context) (contracts.ProbeResult, 
 	}
 	closeBody := func() error { return resp.Body.Close() }
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		statusErr := fmt.Errorf("proxy trace HTTP status %d", resp.StatusCode)
+		label := "proxy trace"
+		if p.StatusOnly {
+			label = "proxy probe"
+		}
+		statusErr := fmt.Errorf("%s HTTP status %d", label, resp.StatusCode)
 		return contracts.ProbeResult{Status: health.Unavailable, Detail: statusErr.Error()}, errors.Join(statusErr, closeBody())
 	}
 	if p.StatusOnly {
@@ -195,6 +192,49 @@ var (
 	errSOCKS5ConnectRefused   = errors.New("server refused CONNECT")
 	errSOCKS5UnknownAddrType  = errors.New("server sent unknown address type")
 )
+
+func normalizeProxyListenerAddress(address string, disableIPv4, disableIPv6 bool) (string, bool, error) {
+	if strings.HasPrefix(address, ":") || strings.HasPrefix(address, "0.0.0.0:") {
+		_, port, err := net.SplitHostPort(address)
+		if err != nil {
+			return "", false, fmt.Errorf("parse proxy listener address: %w", err)
+		}
+		loopbackHost := "127.0.0.1"
+		if strings.HasPrefix(address, ":") && disableIPv4 && !disableIPv6 {
+			loopbackHost = "::1"
+		}
+		return net.JoinHostPort(loopbackHost, port), true, nil
+	}
+	if strings.HasPrefix(address, "[::]:") {
+		_, port, err := net.SplitHostPort(address)
+		if err != nil {
+			return "", false, fmt.Errorf("parse proxy listener address: %w", err)
+		}
+		return net.JoinHostPort("::1", port), true, nil
+	}
+	return address, false, nil
+}
+
+func compatibleLoopbackNetwork(network, address string) string {
+	host, _, err := net.SplitHostPort(address)
+	if err != nil {
+		return network
+	}
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return network
+	}
+	if ip.To4() != nil {
+		if network == "tcp6" {
+			return "tcp4"
+		}
+		return network
+	}
+	if network == "tcp4" {
+		return "tcp6"
+	}
+	return network
+}
 
 func socks5ConnectNetwork(dialCtx context.Context, network, proxyAddr, target string) (net.Conn, error) {
 	if dialCtx == nil {

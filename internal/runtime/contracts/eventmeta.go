@@ -201,11 +201,12 @@ func (t EventType) FailureLevel() slog.Level {
 	case EventEgressPolicyApplied, EventLocalEgressPolicyApplied, EventGostExited, EventKresdExited,
 		EventKresdRecoveryExhausted, EventRecoveryEscalated,
 		EventResolverPhaseViolation, EventKresdTreeRestarted,
+		EventRegistrationCorrupt, EventLicenseApplied,
 		EventDnsproxyExited, EventDnsproxyRecoveryExhausted:
 		return slog.LevelError
 	case EventDBusStarted, EventWarpServiceStarted, EventRegistrationObserved,
-		EventRegistrationCorrupt, EventWANUnavailable, EventRegistered,
-		EventLicenseApplied, EventConnected, EventControlReady,
+		EventWANUnavailable, EventRegistered,
+		EventConnected, EventControlReady,
 		EventDataPlaneReady, EventReady, EventGostStarted, EventGostListenerReady,
 		EventGostProxyReady, EventKresdStarted, EventKresdListenerReady,
 		EventKresdLocalDNSReady, EventKresdExternalDNSReady, EventRecoveryObserved,
@@ -247,7 +248,7 @@ var eventLevels = map[EventType]slog.Level{
 	EventKresdTreeRestarted:        slog.LevelError,
 	EventGostStarted:               slog.LevelDebug,
 	EventGostListenerReady:         slog.LevelDebug,
-	EventGostExited:                slog.LevelDebug,
+	EventGostExited:                slog.LevelWarn,
 	EventKresdListenerReady:        slog.LevelDebug,
 	EventKresdLocalDNSReady:        slog.LevelDebug,
 	EventDnsproxyListenerReady:     slog.LevelDebug,
@@ -265,6 +266,9 @@ var eventLevels = map[EventType]slog.Level{
 func EventLevel(e Event) slog.Level {
 	if e.Heartbeat && e.Type == EventWANUnavailable {
 		return slog.LevelDebug
+	}
+	if e.Type == EventRecoveryObserved && e.Err == nil && e.Detail == "wireguard repaired" {
+		return slog.LevelInfo
 	}
 	lvl, ok := eventLevels[e.Type]
 	if !ok {
@@ -410,9 +414,15 @@ var eventRecordBuilders = map[EventType]eventRecordBuilder{
 		if e.Detail != "" {
 			attrs = append(attrs, slog.Group("gost", slog.String("args", e.Detail)))
 		}
-		return logging.Record{Component: comp, Action: logging.EventGostStarted, Outcome: logging.OutcomeSuccess, Message: "GOST proxy started", Attrs: attrs}
+		outcome := logging.OutcomeSuccess
+		msg := "GOST proxy started"
+		if e.Err != nil {
+			outcome = logging.OutcomeFailure
+			msg = "GOST proxy failed to start"
+		}
+		return logging.Record{Component: comp, Action: logging.EventGostStarted, Outcome: outcome, Message: msg, Err: e.Err, Attrs: attrs}
 	},
-	EventGostListenerReady:      detailGroupOutcomeRecord("listener", "address", logging.EventGostListenerReady, logging.EventGostListenerReady, "GOST listener ready", "GOST listener readiness check failed"),
+	EventGostListenerReady:      detailGroupOutcomeRecord("listener", "address", logging.EventGostListenerReady, logging.EventGostProbeFailed, "GOST listener ready", "GOST listener readiness check failed"),
 	EventGostProxyReady:         detailGroupOutcomeRecord("probe", "detail", logging.EventGostReady, logging.EventGostProbeFailed, "GOST proxy verified ready", "GOST proxy probe failed"),
 	EventGostExited:             detailGroupFailureRecord("process", "reason", logging.EventGostExited, "GOST proxy exited", true),
 	EventKresdStarted:           simpleOutcomeRecord(logging.EventKresdStarted, logging.EventKresdFailed, "Kresd resolver started", "Kresd resolver failed"),
@@ -422,7 +432,11 @@ var eventRecordBuilders = map[EventType]eventRecordBuilder{
 	EventKresdExited:            detailGroupFailureRecord("process", "reason", logging.EventKresdExited, "Kresd resolver exited", true),
 	EventKresdRecoveryExhausted: detailGroupFailureRecord("recovery", "classification", logging.EventKresdRecoveryExhausted, "Kresd recovery attempts exhausted", false),
 	EventKresdTreeRestarted: func(comp logging.Component, e Event) logging.Record {
-		return logging.Record{Component: comp, Action: logging.EventKresdTreeRestarted, Outcome: logging.OutcomeFailure, Message: "Kresd worker tree restarted", ErrorCode: e.CodeOrDefault(), Attrs: parseSupervisorDetail(e.Detail)}
+		code := e.CodeOrDefault()
+		if code == "" {
+			code = CodeKresdTreeRestarted
+		}
+		return logging.Record{Component: comp, Action: logging.EventKresdTreeRestarted, Outcome: logging.OutcomeFailure, Message: "Kresd worker tree restarted", Err: e.Err, ErrorCode: code, Attrs: parseSupervisorDetail(e.Detail)}
 	},
 	EventDnsproxyStarted:           simpleOutcomeRecord(logging.EventDnsproxyStarted, logging.EventDnsproxyFailed, "Dnsproxy resolver started", "Dnsproxy resolver failed"),
 	EventDnsproxyListenerReady:     simpleOutcomeRecord(logging.EventDnsproxyListenerReady, logging.EventDnsproxyFailed, "Dnsproxy listener ready", "Dnsproxy listener readiness check failed"),
@@ -451,6 +465,21 @@ var eventRecordBuilders = map[EventType]eventRecordBuilder{
 	EventRecoveryObserved: recoveryObservedRecord,
 	EventRecoveryEscalated: func(comp logging.Component, e Event) logging.Record {
 		attrs := buildRecoveryAttrs(e)
+		if strings.Contains(strings.ToLower(e.Detail), "resolver") {
+			outcome := logging.OutcomeSuccess
+			if e.Err != nil {
+				outcome = logging.OutcomeFailure
+			}
+			return logging.Record{
+				Component:       comp,
+				TargetComponent: logging.ComponentStub,
+				Action:          logging.EventRecoveryEscalated,
+				Outcome:         outcome,
+				Message:         "Resolver rewrite flapping; cooling down",
+				Err:             e.Err,
+				Attrs:           attrs,
+			}
+		}
 		outcome := logging.OutcomeSuccess
 		msg := "Recovery escalated to WARP reconnect"
 		if e.Err != nil {
@@ -473,7 +502,11 @@ var eventRecordBuilders = map[EventType]eventRecordBuilder{
 		if e.Detail != "" {
 			attrs = append(attrs, slog.Group("resolver", slog.String("writer", "warp-svc"), slog.String("summary", e.Detail)))
 		}
-		return logging.Record{Component: comp, TargetComponent: logging.ComponentStub, Action: logging.EventResolverWarpOverwrite, Outcome: logging.OutcomeSuccess, Message: "WARP overwrote steered resolv.conf", Err: e.Err, Attrs: attrs}
+		outcome := logging.OutcomeSuccess
+		if e.Err != nil {
+			outcome = logging.OutcomeFailure
+		}
+		return logging.Record{Component: comp, TargetComponent: logging.ComponentStub, Action: logging.EventResolverWarpOverwrite, Outcome: outcome, Message: "WARP overwrote steered resolv.conf", Err: e.Err, Attrs: attrs}
 	},
 	EventRecoveryPoll: func(comp logging.Component, e Event) logging.Record {
 		target := inferTargetComponent(e.Detail)
@@ -586,14 +619,18 @@ func inferTargetComponent(detail string) logging.Component {
 	switch {
 	case strings.Contains(lower, "wireguard") || strings.Contains(lower, "wg0"):
 		return logging.ComponentWireGuard
-	case strings.Contains(lower, "kresd") || strings.Contains(lower, "dnssec"):
-		return logging.ComponentKresd
+	case strings.Contains(lower, "dnsproxy"):
+		return logging.ComponentDnsproxy
+	case strings.Contains(lower, "dbus"):
+		return logging.ComponentDBus
 	case strings.Contains(lower, "stub") || strings.Contains(lower, "resolver"):
 		return logging.ComponentStub
-	case strings.Contains(lower, "gost"):
-		return logging.ComponentGost
+	case strings.Contains(lower, "kresd") || strings.Contains(lower, "dnssec"):
+		return logging.ComponentKresd
 	case strings.Contains(lower, "warp"):
 		return logging.ComponentWarp
+	case strings.Contains(lower, "gost"):
+		return logging.ComponentGost
 	default:
 		return ""
 	}

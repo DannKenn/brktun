@@ -892,10 +892,14 @@ func sleepBetweenStaleKresdStops(workerCount, supervisorCount int, sleep func(ti
 }
 
 func reapStaleDNSChild(pid int) error {
-	return reapStaleKresdProcess(pid, syscall.Wait4)
+	return reapStaleDNSProcess(pid, "DNS", syscall.Wait4)
 }
 
 func reapStaleKresdProcess(pid int, wait4 func(int, *syscall.WaitStatus, int, *syscall.Rusage) (int, error)) error {
+	return reapStaleDNSProcess(pid, "Kresd", wait4)
+}
+
+func reapStaleDNSProcess(pid int, name string, wait4 func(int, *syscall.WaitStatus, int, *syscall.Rusage) (int, error)) error {
 	for range 100 {
 		var status syscall.WaitStatus
 		reaped, err := wait4(pid, &status, syscall.WNOHANG, nil)
@@ -903,14 +907,14 @@ func reapStaleKresdProcess(pid int, wait4 func(int, *syscall.WaitStatus, int, *s
 			if errors.Is(err, syscall.ECHILD) || errors.Is(err, syscall.ESRCH) {
 				return nil
 			}
-			return fmt.Errorf("reap stale Kresd pid %d: %w", pid, err)
+			return fmt.Errorf("reap stale %s pid %d: %w", name, pid, err)
 		}
 		if reaped == pid {
 			return nil
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	return fmt.Errorf("reap stale Kresd pid %d: timeout", pid)
+	return fmt.Errorf("reap stale %s pid %d: timeout", name, pid)
 }
 
 func isStaleKresdCommand(cmdline []byte) bool {
@@ -998,7 +1002,10 @@ func waitDNSListenerReady(ctx context.Context, proc *supervisor.Process, name, a
 		}
 		select {
 		case <-waitCtx.Done():
-			return fmt.Errorf("%w (%s): %w", errKresdListenerReadinessTimeout, name, errors.Join(waitCtx.Err(), fmt.Errorf("last probe: %w", lastErr)))
+			if strings.EqualFold(name, "kresd") {
+				return fmt.Errorf("%w (%s): %w", errKresdListenerReadinessTimeout, name, errors.Join(waitCtx.Err(), fmt.Errorf("last probe: %w", lastErr)))
+			}
+			return fmt.Errorf("%s listener readiness timeout: %w", name, errors.Join(waitCtx.Err(), fmt.Errorf("last probe: %w", lastErr)))
 		case <-proc.Done():
 			return earlyExit(proc.Wait())
 		case <-ticker.C:

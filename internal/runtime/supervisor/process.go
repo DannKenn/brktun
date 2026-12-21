@@ -311,8 +311,7 @@ type childOutputStream struct {
 	repeats                   int
 	ruleCounts                map[string]int
 	now                       func() time.Time
-	lastDemotedResetSID       string
-	lastDemotedResetMsg       string
+	demotedResetSIDs          map[string]string
 	servfailSuppressed        int
 	servfailLastReport        time.Time
 	resolverRefusedSuppressed int
@@ -540,6 +539,12 @@ func (s *childOutputStream) classifyLevel(ctx context.Context, message string, n
 		return slog.LevelDebug
 	}
 
+	if s.component == string(logging.ComponentDnsproxy) && s.stream == streamStderr {
+		if level, ok := dnsproxyNativeLevel(message); ok {
+			return level
+		}
+	}
+
 	if s.component == string(logging.ComponentGost) && s.stream == streamStderr {
 		return s.classifyGostStderrLevel(ctx, message, now)
 	}
@@ -551,12 +556,39 @@ func (s *childOutputStream) classifyLevel(ctx context.Context, message string, n
 		if isWarpError(message) || isWarpWarning(message) {
 			return slog.LevelWarn
 		}
+		if s.stream == streamStderr && isWarpInfoOrDebug(message) {
+			return slog.LevelDebug
+		}
 	}
 
 	if s.stream == streamStderr {
 		return slog.LevelWarn
 	}
 	return slog.LevelDebug
+}
+
+var dnsproxyNativeLogLevelRE = regexp.MustCompile(`\[(trace|debug|info|warn|warning|error|fatal)\]`)
+
+func dnsproxyNativeLevel(message string) (slog.Level, bool) {
+	match := dnsproxyNativeLogLevelRE.FindStringSubmatch(strings.ToLower(logging.StripANSI(message)))
+	if match == nil {
+		return 0, false
+	}
+	switch match[1] {
+	case "trace", "debug", "info":
+		return slog.LevelDebug, true
+	default:
+		return slog.LevelWarn, true
+	}
+}
+
+func isWarpInfoOrDebug(message string) bool {
+	return strings.Contains(message, " INFO ") ||
+		strings.Contains(message, " DEBUG ") ||
+		strings.Contains(message, "\x1b[32mINFO\x1b[0m") ||
+		strings.Contains(message, "\x1b[32mINFO\x1b[39m") ||
+		strings.Contains(message, "\x1b[34mDEBUG\x1b[0m") ||
+		strings.Contains(message, "\x1b[34mDEBUG\x1b[39m")
 }
 
 var hevNativeLogPrefix = regexp.MustCompile(`^\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\] \[([A-Z?])\](?: |$)`)
@@ -623,7 +655,8 @@ func newChildRules() []childRule {
 		{component: warpSvcComponent, match: regexp.MustCompile(`Discarding structured log emitted without ZT registration`), boot: slog.LevelDebug, steady: slog.LevelDebug, note: "consumer mode without Zero Trust registration"},
 		{component: warpSvcComponent, match: regexp.MustCompile(`Disconnecting, but reason is unknown`), boot: slog.LevelDebug, steady: slog.LevelDebug, note: "pre-connect transitions"},
 		{component: warpSvcComponent, match: regexp.MustCompile(`IPC writer failed.*Broken pipe`), boot: slog.LevelDebug, steady: slog.LevelDebug, collapse: noisyCollapse, note: "probe closed early, harmless"},
-		{component: warpSvcComponent, match: regexp.MustCompile(`Watchdog reports|watch dog tick|Shutting down watchdog actor`), boot: slog.LevelDebug, steady: slog.LevelWarn, hangEscalate: true, note: "transient at boot; persistent hangs escalate"},
+		{component: warpSvcComponent, match: regexp.MustCompile(`Shutting down watchdog actor|watch dog tick`), boot: slog.LevelDebug, steady: slog.LevelDebug, note: "routine watchdog lifecycle"},
+		{component: warpSvcComponent, match: regexp.MustCompile(`Watchdog reports`), boot: slog.LevelDebug, steady: slog.LevelWarn, hangEscalate: true, note: "transient at boot; persistent hangs escalate"},
 	}
 }
 
@@ -907,6 +940,33 @@ func (s *childOutputStream) recordServfailSuppression(ctx context.Context, now t
 	}
 }
 
+const maxDemotedResetSIDs = 64
+
+func (s *childOutputStream) rememberDemotedReset(sid, msg string) {
+	if sid == "" {
+		return
+	}
+	if s.demotedResetSIDs == nil {
+		s.demotedResetSIDs = make(map[string]string)
+	}
+	if len(s.demotedResetSIDs) >= maxDemotedResetSIDs {
+		clear(s.demotedResetSIDs)
+	}
+	s.demotedResetSIDs[sid] = msg
+}
+
+func (s *childOutputStream) consumeDemotedReset(sid, msg string) bool {
+	if sid == "" || s.demotedResetSIDs == nil {
+		return false
+	}
+	want, ok := s.demotedResetSIDs[sid]
+	if !ok || want != msg {
+		return false
+	}
+	delete(s.demotedResetSIDs, sid)
+	return true
+}
+
 func (s *childOutputStream) classifyGostStructured(message string) (structured, access, noise, isServfail bool) {
 	trimmed := strings.TrimSpace(message)
 	if !strings.HasPrefix(trimmed, "{") {
@@ -921,24 +981,19 @@ func (s *childOutputStream) classifyGostStructured(message string) (structured, 
 	}
 	if gostNoiseLogDisable() {
 		if isGostSinkholeRefused(parsed.level, parsed.msg) {
-			s.lastDemotedResetSID, s.lastDemotedResetMsg = "", ""
 			return true, false, true, false
 		}
 		if isGostClientReset(parsed.level, parsed.msg, parsed.kind) {
-			s.lastDemotedResetSID, s.lastDemotedResetMsg = parsed.sid, parsed.msg
+			s.rememberDemotedReset(parsed.sid, parsed.msg)
 			return true, false, true, false
 		}
-		if parsed.level == gostLevelError && parsed.kind == "service" && parsed.sid != "" &&
-			parsed.sid == s.lastDemotedResetSID && parsed.msg == s.lastDemotedResetMsg {
-			s.lastDemotedResetSID, s.lastDemotedResetMsg = "", ""
+		if parsed.level == gostLevelError && parsed.kind == "service" && s.consumeDemotedReset(parsed.sid, parsed.msg) {
 			return true, false, true, false
 		}
 		if isGostResolverSERVFAIL(parsed.level, parsed.msg) {
-			s.lastDemotedResetSID, s.lastDemotedResetMsg = "", ""
 			return true, false, true, true
 		}
 	}
-	s.lastDemotedResetSID, s.lastDemotedResetMsg = "", ""
 	switch parsed.level {
 	case "debug", "trace":
 		return true, false, true, false
@@ -984,6 +1039,8 @@ func (s *childOutputStream) recordLocalResolverRefused(now time.Time) slog.Level
 
 func (s *childOutputStream) flushResolverRefusedSummary(ctx context.Context) {
 	if s.resolverRefusedSuppressed <= 0 || s.logger == nil {
+		s.resolverRefusedSuppressed = 0
+		s.resolverRefusedLastReport = time.Time{}
 		return
 	}
 	normComp, procName := logging.NormalizeProcessComponent(s.component)

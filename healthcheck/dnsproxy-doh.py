@@ -78,23 +78,54 @@ def dnsproxy_process_alive(proc_root: Path = Path("/proc")) -> tuple[bool, str]:
     return False, "dnsproxy process is not running"
 
 
-def parse_doh_upstreams(config_path: Path) -> list[str]:
-    upstreams: list[str] = []
+def _strip_inline_comment(value: str) -> str:
+    quote: str | None = None
+    escaped = False
+    for idx, ch in enumerate(value):
+        if escaped:
+            escaped = False
+            continue
+        if quote is not None:
+            if ch == "\\" and quote == '"':
+                escaped = True
+            elif ch == quote:
+                quote = None
+            continue
+        if ch in ('"', "'"):
+            quote = ch
+            continue
+        if ch == "#" and (idx == 0 or value[idx - 1].isspace()):
+            return value[:idx].rstrip()
+    return value.rstrip()
+
+
+def _parse_upstreams(config_path: Path) -> list[str]:
+    entries: list[str] = []
     in_upstream = False
     for raw_line in config_path.read_text(encoding="utf-8").splitlines():
         stripped = raw_line.strip()
         if not stripped or stripped.startswith("#"):
             continue
-        indent = len(raw_line) - len(raw_line.lstrip(" "))
+        indent = len(raw_line) - len(raw_line.lstrip(" \t"))
+        if stripped.startswith("- "):
+            if in_upstream:
+                val = _strip_inline_comment(stripped[2:].strip()).strip('"').strip("'")
+                if val:
+                    entries.append(val)
+            continue
         if indent == 0 and ":" in stripped:
             key = stripped.split(":", 1)[0].strip()
             in_upstream = key == "upstream"
             continue
-        if in_upstream and stripped.startswith("- "):
-            val = stripped[2:].strip().strip('"').strip("'")
-            if val.startswith("https://"):
-                upstreams.append(val)
-    return upstreams
+    return entries
+
+
+def parse_doh_upstreams(config_path: Path) -> list[str]:
+    return [val for val in _parse_upstreams(config_path) if val.startswith("https://")]
+
+
+def has_any_upstream(config_path: Path) -> bool:
+    return bool(_parse_upstreams(config_path))
 
 
 def probe_doh_endpoint(url: str, qname: str, timeout: float = DEFAULT_TIMEOUT) -> tuple[bool, str]:
@@ -128,7 +159,7 @@ def resolve_config_path(explicit: str | None = None) -> Path:
     if explicit:
         return Path(explicit)
     env_config = os.environ.get("DNSPROXY_CONFIG", "")
-    if env_config:
+    if env_config and env_config != DEFAULT_CONFIG:
         return Path(env_config)
     default = Path(DEFAULT_CONFIG)
     if default.exists():
@@ -136,6 +167,8 @@ def resolve_config_path(explicit: str | None = None) -> Path:
     fallback = Path(FALLBACK_CONFIG)
     if fallback.exists():
         return fallback
+    if env_config:
+        return Path(env_config)
     return default
 
 
@@ -156,7 +189,9 @@ def main(argv: list[str]) -> int:
 
     upstreams = parse_doh_upstreams(cfg_path)
     if not upstreams:
-        print(f"dnsproxy healthcheck: no https:// DoH upstreams found in {cfg_path}", file=sys.stderr)
+        if has_any_upstream(cfg_path):
+            return 0
+        print(f"dnsproxy healthcheck: no upstreams found in {cfg_path}", file=sys.stderr)
         return 1
 
     qname = f"wdns-doh-{secrets.token_hex(6)}.example.com."
