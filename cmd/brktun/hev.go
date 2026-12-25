@@ -11,12 +11,15 @@ import (
 	"github.com/dannkenn/brktun/internal/runtime/hev"
 )
 
-func launchHev(ctx context.Context, cfg config.HevConfig, readiness *readinessServer, logger *slog.Logger) func() {
+// launchHev supervises Hev. onlyProxy marks a gateway without GOST, whose HFP
+// lane is unusable while Hev is not ready.
+func launchHev(ctx context.Context, cfg config.HevConfig, onlyProxy bool, readiness *readinessServer, logger *slog.Logger) func() {
 	service := new(hev.Service)
 	ctx, cancel := context.WithCancel(ctx)
 	if readiness != nil {
 		readiness.mu.Lock()
 		readiness.hevReady = service.Ready
+		readiness.hfpRequiresHev = onlyProxy
 		readiness.mu.Unlock()
 	}
 	done := make(chan struct{})

@@ -10,7 +10,7 @@ proxy_url=${HEV_PROXY_URL:-socks5h://127.0.0.1:1081}
 probe_url=${WIREGUARD_PROBE_URL:-${WARP_TRACE_URL:-https://cloudflare.com/cdn-cgi/trace}}
 
 set +e
-curl_probe --fail --silent --show-error --max-time 5 --connect-timeout 3 \
+hev_curl_probe --fail --silent --show-error --max-time 5 --connect-timeout 3 \
 	--output /dev/null --noproxy '' --proxy "${proxy_url}" "${probe_url}"
 probe_rc=$?
 set -e

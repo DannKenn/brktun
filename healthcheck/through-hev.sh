@@ -10,7 +10,7 @@ trace_url=${WARP_TRACE_URL:-https://cloudflare.com/cdn-cgi/trace}
 # This is intentionally a proxied request, not a listener/process check. The
 # response must prove that Hev reaches the WARP data plane.
 set +e
-trace=$(curl_probe --fail --silent --show-error --max-time 5 --connect-timeout 3 \
+trace=$(hev_curl_probe --fail --silent --show-error --max-time 5 --connect-timeout 3 \
 	--noproxy '' --proxy "${proxy_url}" "${trace_url}")
 probe_rc=$?
 set -e
@@ -28,7 +28,7 @@ fi
 
 if [ -n "${WDNS_LOCAL_PROBE_URL:-}" ]; then
 	set +e
-	curl_probe --fail --silent --show-error --max-time 5 --connect-timeout 3 \
+	hev_curl_probe --fail --silent --show-error --max-time 5 --connect-timeout 3 \
 		--noproxy '' --proxy "${proxy_url}" "${WDNS_LOCAL_PROBE_URL}" >/dev/null
 	probe_rc=$?
 	set -e

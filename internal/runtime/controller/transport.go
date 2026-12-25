@@ -44,8 +44,8 @@ func validateWARPDependencies(config ControllerConfig) error {
 	if config.DBus == nil || config.WarpService == nil || config.CLI == nil || config.ObserveRegistration == nil || config.WAN == nil || config.DataPlane == nil {
 		return errControllerDependenciesIncomplete
 	}
-	if config.TransportPolicy != nil {
-		return errors.New("runtime controller: TransportPolicy applies only to the wireguard and none transports")
+	if config.TransportPolicy != nil || config.WireGuard != nil {
+		return errors.New("runtime controller: TransportPolicy and WireGuard do not apply to the warp transport")
 	}
 	return nil
 }
@@ -77,19 +77,19 @@ func validateNoneDependencies(config ControllerConfig) error {
 	return nil
 }
 
-func (c *Controller) applyStartupRoutes(ctx context.Context) error {
+func (c *Controller) applyRoutes(ctx context.Context) error {
 	if c.config.Routes == nil {
 		return nil
 	}
 	if err := c.config.Routes.ApplyRoutes(ctx); err != nil {
-		return fmt.Errorf("apply startup routes: %w", err)
+		return fmt.Errorf("apply routes: %w", err)
 	}
 	return nil
 }
 
 func rejectWarpDependencies(config ControllerConfig) error {
 	if config.DBus != nil || config.WarpService != nil || config.CLI != nil || config.ObserveRegistration != nil || config.WAN != nil ||
-		config.BootstrapPolicy != nil || config.BootstrapWGPolicy != nil || config.EgressPolicy != nil || config.LicenseKey != "" {
+		config.BootstrapPolicy != nil || config.EgressPolicy != nil || config.LicenseKey != "" {
 		return fmt.Errorf("%w in the %s transport", errWARPDependenciesNotAllowed, config.Transport)
 	}
 	return nil
@@ -241,7 +241,7 @@ func (c *Controller) startWireGuardTransport(ctx context.Context) ([]contracts.E
 		resetter.ResetAppliedConfHash()
 	}
 	tun := c.config.WireGuardTransport.WithDefaults()
-	if err := c.applyStartupRoutes(ctx); err != nil {
+	if err := c.applyRoutes(ctx); err != nil {
 		c.publishState(ctx, netpath.TransportPhaseDegraded, netpath.TransportPolicyWGOnly, "route setup failed")
 		return nil, err
 	}
@@ -368,9 +368,10 @@ func (c *Controller) recoverNonWarp(opCtx context.Context) ([]contracts.Event, e
 	var err error
 	if c.transport() == appconfig.TransportWireGuard {
 		gostEvents, gostErr := c.restartGost(opCtx)
+		routeErr := c.applyRoutes(opCtx)
 		events, err = c.recoverWireGuardTick(opCtx)
 		events = append(gostEvents, events...)
-		err = errors.Join(gostErr, err)
+		err = errors.Join(gostErr, routeErr, err)
 		resolveEvents, resolveErr := c.reconcileResolver(opCtx)
 		events = append(events, resolveEvents...)
 		if err == nil {

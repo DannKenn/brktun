@@ -1,6 +1,7 @@
 package config
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"net/netip"
@@ -10,6 +11,7 @@ import (
 
 type hevTuning struct {
 	main, misc string
+	udpPorts   string
 	workers    int
 	ipv6Only   bool
 }
@@ -50,15 +52,16 @@ func parseHevTuning(env map[string]string, addr netip.Addr) (hevTuning, error) {
 	if err != nil {
 		return hevTuning{}, err
 	}
-	if _, err := parseResolvInt(env["HEV_PORT"], hevPort, hevPort, hevPort, "HEV_PORT (reserved by transport policy)"); err != nil {
-		return hevTuning{}, err
+	if _, err := parseResolvInt(env["HEV_PORT"], hevPort, hevPort, hevPort, "HEV_PORT"); err != nil {
+		return hevTuning{}, invalidSetting("HEV_PORT", "is reserved by the transport policy; leave unset or use 1081", err)
 	}
 	ipv6Only, err := parseEnvBool("HEV_LISTEN_IPV6_ONLY", env["HEV_LISTEN_IPV6_ONLY"], addr.Is6())
 	if err != nil {
 		return hevTuning{}, err
 	}
 	if ipv6Only && !addr.Is6() {
-		return hevTuning{}, fmt.Errorf("HEV_LISTEN_IPV6_ONLY requires an IPv6 listen address")
+		const reason = "HEV_LISTEN_IPV6_ONLY requires an IPv6 listen address"
+		return hevTuning{}, invalidSetting("HEV_LISTEN_IPV6_ONLY", reason, errors.New(reason))
 	}
 	fastOpen, err := parseEnvBool("HEV_TCP_FASTOPEN", env["HEV_TCP_FASTOPEN"], false)
 	if err != nil {
@@ -78,7 +81,7 @@ func parseHevTuning(env map[string]string, addr netip.Addr) (hevTuning, error) {
 			continue
 		}
 		if !opt.validate(value) {
-			return hevTuning{}, fmt.Errorf("invalid %s", key)
+			return hevTuning{}, invalidSetting(key, "has an invalid value", fmt.Errorf("invalid %s", key))
 		}
 		dst := &main
 		if opt.misc {
@@ -90,7 +93,36 @@ func parseHevTuning(env map[string]string, addr netip.Addr) (hevTuning, error) {
 		dst.WriteString(strconv.Quote(value))
 		dst.WriteByte('\n')
 	}
-	return hevTuning{main: main.String(), misc: misc.String(), workers: workers, ipv6Only: ipv6Only}, nil
+	if err := validateHevUDPAdvertised(env); err != nil {
+		return hevTuning{}, err
+	}
+	return hevTuning{main: main.String(), misc: misc.String(), workers: workers, ipv6Only: ipv6Only, udpPorts: fixedUDPPorts(strings.TrimSpace(env["HEV_UDP_PORT"]))}, nil
+}
+
+// validateHevUDPAdvertised rejects settings that make Hev answer UDP ASSOCIATE
+// with a wildcard address. Hev advertises the public address when set, else
+// the UDP listen address, else the address the client connected to.
+func validateHevUDPAdvertised(env map[string]string) error {
+	const publicV4, publicV6 = "HEV_UDP_PUBLIC_ADDRESS_V4", "HEV_UDP_PUBLIC_ADDRESS_V6"
+	for _, key := range [...]string{publicV4, publicV6} {
+		if ip, err := netip.ParseAddr(strings.TrimSpace(env[key])); err == nil && ip.Unmap().IsUnspecified() {
+			const reason = "must not be a wildcard address"
+			return invalidSetting(key, reason, fmt.Errorf("%s %s", key, reason))
+		}
+	}
+	// An unset value does not parse; invalid ones were already rejected by the
+	// option table.
+	if listen, err := netip.ParseAddr(strings.TrimSpace(env["HEV_UDP_LISTEN_ADDRESS"])); err == nil && listen.Unmap().IsUnspecified() {
+		public := publicV6
+		if listen.Unmap().Is4() {
+			public = publicV4
+		}
+		if strings.TrimSpace(env[public]) == "" {
+			reason := "is a wildcard address: set " + public + " to the address clients reach"
+			return invalidSetting("HEV_UDP_LISTEN_ADDRESS", reason, fmt.Errorf("HEV_UDP_LISTEN_ADDRESS %s", reason))
+		}
+	}
+	return nil
 }
 
 func mapHevLogDefault(key string) string {
@@ -135,6 +167,20 @@ func validHevInterface(raw string) bool {
 	}
 	const allowed = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ-_."
 	return strings.Trim(raw, allowed) == ""
+}
+
+// fixedUDPPorts canonicalises an already validated udp_port; unset and 0 mean
+// an ephemeral port, which no firewall rule can name.
+func fixedUDPPorts(raw string) string {
+	bounds := strings.Split(raw, "-")
+	for i, bound := range bounds {
+		port, err := strconv.ParseUint(bound, 10, 16)
+		if err != nil || port == 0 {
+			return ""
+		}
+		bounds[i] = strconv.FormatUint(port, 10)
+	}
+	return strings.Join(bounds, "-")
 }
 
 func validHevUDPPort(raw string) bool {

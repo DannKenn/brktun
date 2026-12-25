@@ -55,7 +55,7 @@ mapping = {
     ("warp", "enabled"): ("WARP_ENABLED", "bool"),
     ("warp", "ipv6_disable"): ("WARP_IPV6_DISABLE", "bool_flag"),
     ("warp", "ipv4_disable"): ("WARP_IPV4_DISABLE", "bool_flag"),
-    ("warp", "wg_bootstrap_conf"): ("WG_BOOTSTRAP_CONF", "scalar"),
+    ("warp", "underlay_gateway"): ("WARP_UNDERLAY_GATEWAY", "scalar"),
     ("wireguard", "enabled"): ("WIREGUARD_ENABLED", "bool"),
     ("wireguard", "config"): ("WIREGUARD_CONFIG", "scalar"),
     ("wireguard", "probe_url"): ("WIREGUARD_PROBE_URL", "scalar"),
@@ -65,6 +65,8 @@ mapping = {
     ("gost", "enabled"): ("GOST_ENABLED", "bool"),
     ("gost", "proxy_url"): ("GOST_PROXY_URL", "scalar"),
     ("hev", "enabled"): ("HEV_ENABLED", "bool"),
+    ("hev", "username"): ("HEV_USERNAME", "scalar"),
+    ("hev", "password"): ("HEV_PASSWORD", "scalar"),
     ("dnssec", "canary_readiness"): ("WDNS_DNSSEC_CANARY_READINESS", "scalar"),
     ("local_network", "probe_name"): ("WDNS_LOCAL_PROBE_NAME", "scalar"),
     ("local_network", "probe_url"): ("WDNS_LOCAL_PROBE_URL", "scalar"),
@@ -107,7 +109,7 @@ def parse_scalar(raw):
 
 section = None
 values = {}
-with open(path, "r", encoding="utf-8") as fh:
+with open(path, "r", encoding="utf-8-sig") as fh:
     for raw_line in fh:
         stripped = raw_line.strip()
         if not stripped or stripped.startswith("#") or stripped in ("---", "..."):
@@ -137,8 +139,12 @@ with open(path, "r", encoding="utf-8") as fh:
                 val = ""
         values[env_key] = val
 
+# As internal/config: a blank variable is unset, except the address-family
+# flags, where set but empty overrides config.yaml.
+family_flags = ("WARP_IPV4_DISABLE", "WARP_IPV6_DISABLE")
 for env_key, val in values.items():
-    if env_key not in os.environ:
+    current = os.environ.get(env_key)
+    if current is None or (not current.strip() and env_key not in family_flags):
         print(f"{env_key}={shlex.quote(val)}")
         print(f"export {env_key}")
 PYEOF

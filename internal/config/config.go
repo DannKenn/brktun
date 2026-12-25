@@ -65,16 +65,16 @@ func parseListenInterfaces(envKey, raw string) ([]string, error) {
 func validateListenInterfaceName(envKey, part string) (string, error) {
 	name := strings.TrimSpace(part)
 	if name == "" {
-		return "", &envConfigError{key: envKey, err: fmt.Errorf("%s must not contain empty interface names", envKey)}
+		return "", invalidSetting(envKey, "must not contain empty interface names", fmt.Errorf("%s must not contain empty interface names", envKey))
 	}
 	if strings.EqualFold(name, KnotListenInterfacesAll) || name == "*" {
-		return "", &envConfigError{key: envKey, err: fmt.Errorf("%s cannot combine %q with specific interface names", envKey, name)}
+		return "", invalidSetting(envKey, "cannot combine all with specific interface names", fmt.Errorf("%s cannot combine %q with specific interface names", envKey, name))
 	}
 	if name == "lo" || net.ParseIP(name) != nil {
-		return "", &envConfigError{key: envKey, err: fmt.Errorf("%s must name external network interfaces, got %q", envKey, name)}
+		return "", invalidSetting(envKey, "must name external network interfaces", fmt.Errorf("%s must name external network interfaces, got %q", envKey, name))
 	}
 	if !isValidInterfaceName(name) {
-		return "", &envConfigError{key: envKey, err: fmt.Errorf("%s contains invalid interface name %q", envKey, name)}
+		return "", invalidSetting(envKey, "contains an invalid interface name", fmt.Errorf("%s contains invalid interface name %q", envKey, name))
 	}
 	return name, nil
 }
@@ -116,7 +116,21 @@ func ParseDefaultGateway(raw string) (string, error) {
 	}
 	addr, err := parseUnicastGatewayAddr(trimmed)
 	if err != nil {
-		return "", fmt.Errorf("%w %q: %w", ErrInvalidDefaultGateway, raw, err)
+		return "", invalidSetting("WDNS_DEFAULT_GATEWAY", err.Error(), fmt.Errorf("%w %q: %w", ErrInvalidDefaultGateway, raw, err))
+	}
+	return addr.String(), nil
+}
+
+// ParseUnderlayGateway validates WARP_UNDERLAY_GATEWAY as an optional unicast
+// IPv4 literal. Empty disables underlay pinning.
+func ParseUnderlayGateway(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil
+	}
+	addr, err := parseUnicastGatewayAddr(trimmed)
+	if err != nil || !addr.Is4() {
+		return "", invalidSetting("WARP_UNDERLAY_GATEWAY", "must be a unicast IPv4 literal", fmt.Errorf("invalid WARP_UNDERLAY_GATEWAY %q: must be a unicast IPv4 literal", raw))
 	}
 	return addr.String(), nil
 }
@@ -130,22 +144,25 @@ func ParseExtraRoutes(raw string) ([]ExtraRoute, error) {
 	normalized := strings.NewReplacer(";", ",", "\n", ",").Replace(raw)
 	parts := strings.Split(normalized, ",")
 	routes := make([]ExtraRoute, 0, len(parts))
-	seen := make(map[ExtraRoute]struct{}, len(parts))
+	gateways := make(map[string]string, len(parts))
 	for _, part := range parts {
 		if strings.TrimSpace(part) == "" {
-			return nil, fmt.Errorf("invalid WDNS_EXTRA_ROUTES %q: empty route entry", raw)
+			return nil, invalidSetting("WDNS_EXTRA_ROUTES", "contains an empty route entry", fmt.Errorf("invalid WDNS_EXTRA_ROUTES %q: empty route entry", raw))
 		}
 		fields := strings.Fields(part)
 		if len(fields) != 3 || !strings.EqualFold(fields[1], "via") {
-			return nil, fmt.Errorf("invalid WDNS_EXTRA_ROUTES entry %q: use \"<CIDR> via <gateway>\"", strings.TrimSpace(part))
+			return nil, invalidSetting("WDNS_EXTRA_ROUTES", `entries must be "<CIDR> via <gateway>"`, fmt.Errorf("invalid WDNS_EXTRA_ROUTES entry %q: use \"<CIDR> via <gateway>\"", strings.TrimSpace(part)))
 		}
 		route, err := ValidateExtraRoute(ExtraRoute{Destination: fields[0], Gateway: fields[2]})
 		if err != nil {
 			return nil, fmt.Errorf("invalid WDNS_EXTRA_ROUTES entry %q: %w", strings.TrimSpace(part), err)
 		}
-		if _, ok := seen[route]; !ok {
-			seen[route] = struct{}{}
+		gateway, seen := gateways[route.Destination]
+		if !seen {
+			gateways[route.Destination] = route.Gateway
 			routes = append(routes, route)
+		} else if gateway != route.Gateway {
+			return nil, invalidSetting("WDNS_EXTRA_ROUTES", "names two gateways for one destination", fmt.Errorf("invalid WDNS_EXTRA_ROUTES: destination %q has gateways %q and %q", route.Destination, gateway, route.Gateway))
 		}
 	}
 	return routes, nil
@@ -157,18 +174,18 @@ var limitedBroadcastIPv4 = netip.AddrFrom4([4]byte{255, 255, 255, 255})
 func ValidateExtraRoute(route ExtraRoute) (ExtraRoute, error) {
 	prefix, err := netip.ParsePrefix(strings.TrimSpace(route.Destination))
 	if err != nil || !prefix.IsValid() || prefix != prefix.Masked() || prefix.Bits() == 0 {
-		return ExtraRoute{}, fmt.Errorf("destination %q must be a canonical non-default CIDR prefix", route.Destination)
+		return ExtraRoute{}, invalidSetting("WDNS_EXTRA_ROUTES", "destination must be a canonical non-default CIDR prefix", fmt.Errorf("destination %q must be a canonical non-default CIDR prefix", route.Destination))
 	}
 	dstAddr := prefix.Addr()
 	if dstAddr.IsUnspecified() || dstAddr.IsLoopback() || dstAddr.IsMulticast() || dstAddr == limitedBroadcastIPv4 || dstAddr.Is4In6() {
-		return ExtraRoute{}, fmt.Errorf("destination %q must be a routable unicast CIDR prefix", route.Destination)
+		return ExtraRoute{}, invalidSetting("WDNS_EXTRA_ROUTES", "destination must be a routable unicast CIDR prefix", fmt.Errorf("destination %q must be a routable unicast CIDR prefix", route.Destination))
 	}
 	gw, err := parseUnicastGatewayAddr(strings.TrimSpace(route.Gateway))
 	if err != nil {
-		return ExtraRoute{}, err
+		return ExtraRoute{}, invalidSetting("WDNS_EXTRA_ROUTES", err.Error(), err)
 	}
 	if dstAddr.Is4() != gw.Is4() {
-		return ExtraRoute{}, fmt.Errorf("destination %q and gateway %q must share the same IP family", route.Destination, route.Gateway)
+		return ExtraRoute{}, invalidSetting("WDNS_EXTRA_ROUTES", "destination and gateway must share the same IP family", fmt.Errorf("destination %q and gateway %q must share the same IP family", route.Destination, route.Gateway))
 	}
 	return ExtraRoute{Destination: prefix.String(), Gateway: gw.String()}, nil
 }
@@ -180,6 +197,10 @@ func parseUnicastGatewayAddr(raw string) (netip.Addr, error) {
 	}
 	if addr.IsUnspecified() || addr.IsLoopback() || addr.IsMulticast() || addr == limitedBroadcastIPv4 {
 		return netip.Addr{}, errors.New("gateway must be a routable unicast IP address")
+	}
+	// Routes name no interface, which the kernel requires for fe80::/10.
+	if addr.Is6() && addr.IsLinkLocalUnicast() {
+		return netip.Addr{}, errors.New("gateway must not be an IPv6 link-local address")
 	}
 	return addr, nil
 }
@@ -231,11 +252,11 @@ func ParseLocalCIDRs(raw string) ([]string, error) {
 	for _, part := range parts {
 		token := strings.TrimSpace(part)
 		if token == "" {
-			return nil, fmt.Errorf("%w: WDNS_LOCAL_CIDRS contains an empty entry in %q", errUnsupportedV1Config, raw)
+			return nil, invalidSetting("WDNS_LOCAL_CIDRS", "contains an empty entry", fmt.Errorf("%w: WDNS_LOCAL_CIDRS contains an empty entry in %q", errUnsupportedV1Config, raw))
 		}
 		prefix, err := netip.ParsePrefix(token)
 		if err != nil || !IsAllowedLocalPrefix(prefix) {
-			return nil, fmt.Errorf("%w: WDNS_LOCAL_CIDRS entry %q must be a canonical CIDR within RFC1918, 100.64.0.0/10, or fc00::/7", errUnsupportedV1Config, token)
+			return nil, invalidSetting("WDNS_LOCAL_CIDRS", "entries must be canonical CIDRs within RFC1918, 100.64.0.0/10, or fc00::/7", fmt.Errorf("%w: WDNS_LOCAL_CIDRS entry %q must be a canonical CIDR within RFC1918, 100.64.0.0/10, or fc00::/7", errUnsupportedV1Config, token))
 		}
 		canonical := prefix.String()
 		if _, ok := seen[canonical]; !ok {
@@ -257,11 +278,11 @@ func ParseLocalDNS(raw string) ([]string, error) {
 	for _, part := range parts {
 		token := strings.TrimSpace(part)
 		if token == "" {
-			return nil, fmt.Errorf("%w: WDNS_LOCAL_DNS contains an empty entry in %q", errUnsupportedV1Config, raw)
+			return nil, invalidSetting("WDNS_LOCAL_DNS", "contains an empty entry", fmt.Errorf("%w: WDNS_LOCAL_DNS contains an empty entry in %q", errUnsupportedV1Config, raw))
 		}
 		addr, err := netip.ParseAddr(token)
 		if err != nil || !IsAllowedLocalAddr(addr) {
-			return nil, fmt.Errorf("%w: WDNS_LOCAL_DNS entry %q must be an IP within RFC1918, 100.64.0.0/10, or fc00::/7", errUnsupportedV1Config, token)
+			return nil, invalidSetting("WDNS_LOCAL_DNS", "entries must be IPs within RFC1918, 100.64.0.0/10, or fc00::/7", fmt.Errorf("%w: WDNS_LOCAL_DNS entry %q must be an IP within RFC1918, 100.64.0.0/10, or fc00::/7", errUnsupportedV1Config, token))
 		}
 		canonical := addr.String()
 		if _, ok := seen[canonical]; !ok {
@@ -295,7 +316,7 @@ func ParseDNSUpstreams(raw string) ([]DNSUpstream, error) {
 	for _, part := range parts {
 		token := strings.TrimSpace(part)
 		if token == "" {
-			return nil, fmt.Errorf("%w: WDNS_DNS_UPSTREAMS contains an empty entry in %q", errUnsupportedV1Config, raw)
+			return nil, invalidSetting("WDNS_DNS_UPSTREAMS", "contains an empty entry", fmt.Errorf("%w: WDNS_DNS_UPSTREAMS contains an empty entry in %q", errUnsupportedV1Config, raw))
 		}
 		var upstream DNSUpstream
 		if addr, err := netip.ParseAddr(token); err == nil {
@@ -303,7 +324,7 @@ func ParseDNSUpstreams(raw string) ([]DNSUpstream, error) {
 		} else if ap, err := netip.ParseAddrPort(token); err == nil && ap.Port() > 0 {
 			upstream = DNSUpstream{Host: ap.Addr().Unmap().String(), Port: int(ap.Port())}
 		} else {
-			return nil, fmt.Errorf("%w: WDNS_DNS_UPSTREAMS entry %q must be an IP or IP:port", errUnsupportedV1Config, token)
+			return nil, invalidSetting("WDNS_DNS_UPSTREAMS", "entries must be an IP or IP:port", fmt.Errorf("%w: WDNS_DNS_UPSTREAMS entry %q must be an IP or IP:port", errUnsupportedV1Config, token))
 		}
 		key := upstream.String()
 		if _, ok := seen[key]; !ok {
@@ -325,7 +346,7 @@ func ParseLocalDomains(raw string) ([]string, error) {
 	for _, part := range parts {
 		domain, err := normalizeLocalDomain(part)
 		if err != nil {
-			return nil, err
+			return nil, invalidSetting("WDNS_LOCAL_DOMAINS", "entries must be valid domain names", err)
 		}
 		if _, ok := seen[domain]; !ok {
 			seen[domain] = struct{}{}
@@ -346,7 +367,7 @@ func parseOptionalDomainEnv(raw, envName string) (string, error) {
 	}
 	name, err := normalizeLocalDomain(raw)
 	if err != nil {
-		return "", &envConfigError{key: envName, err: fmt.Errorf("%w: invalid %s %q", errUnsupportedV1Config, envName, raw)}
+		return "", invalidSetting(envName, "must be a valid domain name", fmt.Errorf("%w: invalid %s %q", errUnsupportedV1Config, envName, raw))
 	}
 	return name, nil
 }
@@ -380,7 +401,7 @@ func ParseDNSSECCanaryReadiness(raw string) (DNSSECCanaryReadiness, error) {
 	case string(DNSSECCanaryReadinessEnforce):
 		return DNSSECCanaryReadinessEnforce, nil
 	default:
-		return "", &envConfigError{key: envDNSSECCanaryReadiness, err: fmt.Errorf("%w %q: use %s or %s", errInvalidDNSSECCanaryReadiness, raw, DNSSECCanaryReadinessReport, DNSSECCanaryReadinessEnforce)}
+		return "", invalidSetting(envDNSSECCanaryReadiness, "use report or enforce", fmt.Errorf("%w %q: use %s or %s", errInvalidDNSSECCanaryReadiness, raw, DNSSECCanaryReadinessReport, DNSSECCanaryReadinessEnforce))
 	}
 }
 
@@ -416,14 +437,14 @@ func parseDNSSECCanary(env map[string]string, c *Config) error {
 		return err
 	}
 	if positive != "" && positive == negative {
-		return fmt.Errorf("%w: %s and %s (%q)", errDNSSECCanaryNamesMustDiffer, envDNSSECCanaryPositiveName, envDNSSECCanaryNegativeName, positive)
+		return invalidSetting(envDNSSECCanaryPositiveName, "must differ from "+envDNSSECCanaryNegativeName, fmt.Errorf("%w: %s and %s (%q)", errDNSSECCanaryNamesMustDiffer, envDNSSECCanaryPositiveName, envDNSSECCanaryNegativeName, positive))
 	}
 	readiness, err := ParseDNSSECCanaryReadiness(env[envDNSSECCanaryReadiness])
 	if err != nil {
 		return err
 	}
 	if readiness == DNSSECCanaryReadinessEnforce && (!c.KresdEnabled || !c.ReadinessEnabled) {
-		return fmt.Errorf("%w (%s=%s)", errDNSSECCanaryEnforceRequires, envDNSSECCanaryReadiness, DNSSECCanaryReadinessEnforce)
+		return invalidSetting(envDNSSECCanaryReadiness, "enforce requires KRESD_ENABLED=true and READINESS_ENABLED=true", fmt.Errorf("%w (%s=%s)", errDNSSECCanaryEnforceRequires, envDNSSECCanaryReadiness, DNSSECCanaryReadinessEnforce))
 	}
 	c.DNSSECCanaryPositiveName = positive
 	c.DNSSECCanaryNegativeName = negative
@@ -438,7 +459,7 @@ func parseOptionalBoolEnv(raw, envName string) (bool, error) {
 	case "1", "true", "yes", "on":
 		return true, nil
 	default:
-		return false, fmt.Errorf("unsupported V1 configuration: invalid %s %q", envName, raw)
+		return false, invalidSetting(envName, "use true, false, 1, 0, yes, no, on or off", fmt.Errorf("unsupported V1 configuration: invalid %s %q", envName, raw))
 	}
 }
 
@@ -520,7 +541,7 @@ func ValidateKnotWorkerLogFile(path string) error {
 	if path == "" || path == KnotWorkerLogFilePath {
 		return nil
 	}
-	return fmt.Errorf("%w: must be empty or %q", ErrInvalidKnotWorkerLogFile, KnotWorkerLogFilePath)
+	return invalidSetting("KNOT_WORKER_LOG_FILE", "must be empty or "+KnotWorkerLogFilePath, fmt.Errorf("%w: must be empty or %q", ErrInvalidKnotWorkerLogFile, KnotWorkerLogFilePath))
 }
 
 const KnotSupervisorLogFilePath = "/run/knot-resolver/supervisord.log"
@@ -532,7 +553,7 @@ func ValidateKnotSupervisorLogFile(path string) error {
 	if path == "" || path == KnotSupervisorLogFilePath {
 		return nil
 	}
-	return fmt.Errorf("%w: must be empty or %q", ErrInvalidKnotSupervisorLogFile, KnotSupervisorLogFilePath)
+	return invalidSetting("KNOT_SUPERVISOR_LOG_FILE", "must be empty or "+KnotSupervisorLogFilePath, fmt.Errorf("%w: must be empty or %q", ErrInvalidKnotSupervisorLogFile, KnotSupervisorLogFilePath))
 }
 
 // Resolver trigger knobs (debounced inotify rewrite): every value has a
@@ -564,7 +585,8 @@ func ParseResolvKnobs(raw map[string]string) (debounce, maxWait time.Duration, f
 		return debounce, maxWait, flapMax, flapWindow, cooldown, nil, err
 	}
 	if maxWait < debounce {
-		return debounce, maxWait, flapMax, flapWindow, cooldown, nil, fmt.Errorf("RESOLV_MAX_WAIT_MS must cover RESOLV_DEBOUNCE_MS")
+		const reason = "RESOLV_MAX_WAIT_MS must cover RESOLV_DEBOUNCE_MS"
+		return debounce, maxWait, flapMax, flapWindow, cooldown, nil, invalidSetting("RESOLV_MAX_WAIT_MS", reason, errors.New(reason))
 	}
 	flapMax, err = parseResolvInt(raw["RESOLV_FLAP_MAX"], DefaultResolvFlapMax, 1, 1000, "RESOLV_FLAP_MAX")
 	if err != nil {
@@ -593,7 +615,7 @@ func parseResolvMs(raw string, def, min, max int, key string) (time.Duration, er
 	}
 	n, err := strconv.Atoi(strings.TrimSpace(raw))
 	if err != nil || n < min || n > max {
-		return 0, &envConfigError{key: key, err: fmt.Errorf("%w: %s must be an integer in [%d, %d]", errInvalidEnvInt, key, min, max)}
+		return 0, invalidSetting(key, fmt.Sprintf("must be an integer in [%d, %d]", min, max), fmt.Errorf("%w: %s must be an integer in [%d, %d]", errInvalidEnvInt, key, min, max))
 	}
 	return time.Duration(n) * time.Millisecond, nil
 }
@@ -604,7 +626,7 @@ func parseResolvInt(raw string, def, min, max int, key string) (int, error) {
 	}
 	n, err := strconv.Atoi(strings.TrimSpace(raw))
 	if err != nil || n < min || n > max {
-		return 0, &envConfigError{key: key, err: fmt.Errorf("%w: %s must be an integer in [%d, %d]", errInvalidEnvInt, key, min, max)}
+		return 0, invalidSetting(key, fmt.Sprintf("must be an integer in [%d, %d]", min, max), fmt.Errorf("%w: %s must be an integer in [%d, %d]", errInvalidEnvInt, key, min, max))
 	}
 	return n, nil
 }
@@ -618,7 +640,7 @@ func parseResolvAddrs(raw string) ([]string, error) {
 		addr := strings.TrimSpace(part)
 		parsed := net.ParseIP(addr)
 		if parsed == nil || parsed.To4() == nil {
-			return nil, fmt.Errorf("RESOLV_ACCEPTED_ADDRS must be comma-separated IPv4 literals, got %q", part)
+			return nil, invalidSetting("RESOLV_ACCEPTED_ADDRS", "must be comma-separated IPv4 literals", fmt.Errorf("RESOLV_ACCEPTED_ADDRS must be comma-separated IPv4 literals, got %q", part))
 		}
 		accepted = append(accepted, parsed.String())
 	}
@@ -634,21 +656,6 @@ const (
 	minWarpSleep = 100 * time.Millisecond
 	maxWarpSleep = time.Hour
 )
-
-// WG_SYNC_INTERVAL contract: how often the recovery loop inspects the
-// wg0.conf path for user swaps (10m, 30m, 60m, 1d style values; m =
-// minute, h = hour, d = day). Empty selects the default. Anything else
-// fails closed at parse time: an uninspected conf is a silent downgrade
-// risk, never a quiet default.
-const (
-	defaultWGSyncInterval = DefaultWGSyncInterval
-	minWGSyncInterval     = time.Minute
-	maxWGSyncInterval     = 7 * 24 * time.Hour
-)
-
-// DefaultWGSyncInterval bounds how often the recovery loop inspects the
-// wg0.conf path for user swaps when WG_SYNC_INTERVAL is unset.
-const DefaultWGSyncInterval = 10 * time.Minute
 
 // Secret keeps credentials out of normal formatting and logs.
 type Secret struct{ value string }
@@ -693,7 +700,7 @@ func ParseWarpTunnelProtocol(raw string) (string, error) {
 	case string(TransportWireGuard):
 		return WarpTunnelProtocolWireGuard, nil
 	default:
-		return "", &envConfigError{key: "WARP_TUNNEL_PROTOCOL", err: fmt.Errorf("invalid WARP_TUNNEL_PROTOCOL %q: use MASQUE or WireGuard", raw)}
+		return "", invalidSetting("WARP_TUNNEL_PROTOCOL", "use MASQUE or WireGuard", fmt.Errorf("invalid WARP_TUNNEL_PROTOCOL %q: use MASQUE or WireGuard", raw))
 	}
 }
 
@@ -706,7 +713,7 @@ func ParseWarpMode(raw string) (mode string, explicit bool, err error) {
 	case "tunnel_only", string(TransportWARP):
 		return mode, true, nil
 	default:
-		return "", true, &envConfigError{key: "WARP_MODE", err: fmt.Errorf("%w %q: use tunnel_only or warp", errInvalidWARPMode, raw)}
+		return "", true, invalidSetting("WARP_MODE", "use tunnel_only or warp", fmt.Errorf("%w %q: use tunnel_only or warp", errInvalidWARPMode, raw))
 	}
 }
 
@@ -768,20 +775,26 @@ type WANProbeConfig struct {
 
 // Config contains only parsed control-plane settings. It has no runtime actions.
 type Config struct {
-	WarpMode                 string
-	WarpModeExplicit         bool
-	WarpTunnelProtocol       string
-	WarpSleep                time.Duration
-	WarpAggressiveRecovery   bool
-	LicenseKey               Secret
-	GostEnabled              bool
-	GostArgs                 string
-	GostProxyURL             string
-	GostAccessLogLevel       string
-	GostNoiseLogDisable      bool
-	Hev                      HevConfig
+	WarpUnderlayGateway    string
+	WarpMode               string
+	WarpModeExplicit       bool
+	WarpTunnelProtocol     string
+	WarpSleep              time.Duration
+	WarpAggressiveRecovery bool
+	LicenseKey             Secret
+	GostEnabled            bool
+	GostArgs               string
+	GostProxyURL           string
+	GostAccessLogLevel     string
+	GostNoiseLogDisable    bool
+	Hev                    HevConfig
+	// HFPZAuth, when enabled, guards /hfpz with HTTP Basic.
+	HFPZAuth                 BasicCredentials
 	ReadinessEnabled         bool
 	RegisterWhenMDMExists    bool
+	CacheFlush               bool
+	CacheFlushAlways         bool
+	CacheFlushAlwaysTime     time.Duration
 	BetaFixHostConnectivity  bool
 	WarpEnableNAT            bool
 	DebugEnableQLog          bool
@@ -816,8 +829,6 @@ type Config struct {
 	LogStartupSummary        bool
 	LogStateChangesOnly      bool
 	LogComponents            map[string]string
-	WGBootstrapConf          string
-	WGSyncInterval           time.Duration
 	KresdEnabled             bool
 	DnsproxyEnabled          bool
 	DnsproxyListenInterfaces []string
@@ -841,19 +852,13 @@ type Config struct {
 
 // Transport resolves the mode table: (warp,wg) = (true,false) warp,
 // (false,true) wireguard, (false,false) none, (true,true) is rejected.
-// The legacy WARP-bootstrap WireGuard crutch only exists inside the WARP
-// transport, so WG_BOOTSTRAP_CONF in any other mode is a conflict.
 func (c Config) Transport() (Transport, error) {
 	switch {
 	case c.WarpEnabled && c.WireguardEnabled:
 		return "", errBothTransportsEnabled
 	case c.WarpEnabled:
 		return TransportWARP, nil
-	}
-	if c.WGBootstrapConf != "" {
-		return "", errBootstrapRequiresWARP
-	}
-	if c.WireguardEnabled {
+	case c.WireguardEnabled:
 		return TransportWireGuard, nil
 	}
 	return TransportNone, nil
@@ -870,7 +875,7 @@ func parseEnvBool(name, raw string, def bool) (bool, error) {
 	case "false", "0":
 		return false, nil
 	}
-	return false, &envConfigError{key: name, err: fmt.Errorf("%w %s %q: use true, false, 1 or 0", errInvalidEnvBool, name, raw)}
+	return false, invalidSetting(name, "use true, false, 1 or 0", fmt.Errorf("%w %s %q: use true, false, 1 or 0", errInvalidEnvBool, name, raw))
 }
 
 func parseWireguardConfig(raw string) (string, error) {
@@ -879,7 +884,7 @@ func parseWireguardConfig(raw string) (string, error) {
 		return DefaultWireguardConfig, nil
 	}
 	if filepath.Clean(trimmed) != DefaultWireguardConfig {
-		return "", &envConfigError{key: "WIREGUARD_CONFIG", err: fmt.Errorf("%w %q: path must be %s", errInvalidWireGuardConfig, raw, DefaultWireguardConfig)}
+		return "", invalidSetting("WIREGUARD_CONFIG", "path must be "+DefaultWireguardConfig, fmt.Errorf("%w %q: path must be %s", errInvalidWireGuardConfig, raw, DefaultWireguardConfig))
 	}
 	return DefaultWireguardConfig, nil
 }
@@ -894,7 +899,7 @@ func parseWireguardProbeURL(raw string) (string, error) {
 	}
 	parsed, err := url.Parse(trimmed)
 	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Hostname() == "" || parsed.User != nil {
-		return "", &envConfigError{key: "WIREGUARD_PROBE_URL", err: fmt.Errorf("invalid WIREGUARD_PROBE_URL: %w", errInvalidProbeURL)}
+		return "", invalidSetting("WIREGUARD_PROBE_URL", errInvalidProbeURL.Error(), fmt.Errorf("invalid WIREGUARD_PROBE_URL: %w", errInvalidProbeURL))
 	}
 	return trimmed, nil
 }
@@ -990,18 +995,18 @@ func parseWGDuration(key, raw string, def, minVal, maxVal time.Duration) (time.D
 	var parsed time.Duration
 	if secs, err := strconv.Atoi(trimmed); err == nil {
 		if secs < 0 || int64(secs) > int64(maxVal/time.Second) {
-			return 0, &envConfigError{key: key, err: fmt.Errorf("%w %s %q: must be within [%s, %s]", errInvalidEnvDuration, key, raw, minVal, maxVal)}
+			return 0, invalidSetting(key, fmt.Sprintf("must be within [%s, %s]", minVal, maxVal), fmt.Errorf("%w %s %q: must be within [%s, %s]", errInvalidEnvDuration, key, raw, minVal, maxVal))
 		}
 		parsed = time.Duration(secs) * time.Second
 	} else {
 		var durErr error
 		parsed, durErr = time.ParseDuration(trimmed)
 		if durErr != nil {
-			return 0, &envConfigError{key: key, err: fmt.Errorf("%w %s %q: use seconds or a Go duration within [%s, %s]", errInvalidEnvDuration, key, raw, minVal, maxVal)}
+			return 0, invalidSetting(key, fmt.Sprintf("use seconds or a Go duration within [%s, %s]", minVal, maxVal), fmt.Errorf("%w %s %q: use seconds or a Go duration within [%s, %s]", errInvalidEnvDuration, key, raw, minVal, maxVal))
 		}
 	}
 	if parsed < minVal || parsed > maxVal {
-		return 0, &envConfigError{key: key, err: fmt.Errorf("%w %s %q: must be within [%s, %s]", errInvalidEnvDuration, key, raw, minVal, maxVal)}
+		return 0, invalidSetting(key, fmt.Sprintf("must be within [%s, %s]", minVal, maxVal), fmt.Errorf("%w %s %q: must be within [%s, %s]", errInvalidEnvDuration, key, raw, minVal, maxVal))
 	}
 	return parsed, nil
 }
@@ -1015,15 +1020,19 @@ func ParseEnvironment(env map[string]string) (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	underlayGateway, err := ParseUnderlayGateway(env["WARP_UNDERLAY_GATEWAY"])
+	if err != nil {
+		return Config{}, err
+	}
 	localCIDRs, localDNS, localDomains, localProbeName, err := parseLocalNetworkKnobs(env)
 	if err != nil {
 		return Config{}, err
 	}
 	if env["WARP_ENABLE_NAT"] != "" {
-		return Config{}, fmt.Errorf("%w: WARP_ENABLE_NAT is not supported", errUnsupportedV1Config)
+		return Config{}, invalidSetting("WARP_ENABLE_NAT", "is not supported", fmt.Errorf("%w: WARP_ENABLE_NAT is not supported", errUnsupportedV1Config))
 	}
 	if env["BETA_FIX_HOST_CONNECTIVITY"] != "" {
-		return Config{}, fmt.Errorf("%w: BETA_FIX_HOST_CONNECTIVITY is not supported", errUnsupportedV1Config)
+		return Config{}, invalidSetting("BETA_FIX_HOST_CONNECTIVITY", "is not supported", fmt.Errorf("%w: BETA_FIX_HOST_CONNECTIVITY is not supported", errUnsupportedV1Config))
 	}
 	logCfg, err := parseLoggingEnv(env)
 	if err != nil {
@@ -1063,16 +1072,11 @@ func ParseEnvironment(env map[string]string) (Config, error) {
 		WarpModeExplicit:        warpModeExplicit,
 		WarpSleep:               sleep,
 		LicenseKey:              NewSecret(env["WARP_LICENSE_KEY"]),
-		RegisterWhenMDMExists:   env["REGISTER_WHEN_MDM_EXISTS"] != "",
 		BetaFixHostConnectivity: false,
 		WarpEnableNAT:           false,
-		DebugEnableQLog:         env["DEBUG_ENABLE_QLOG"] != "",
-		WarpStatsLogDisable:     env["WARP_STATS_LOG_DISABLE"] != "",
-		WarpL4StatsBlock:        env["WARP_L4_STATS_BLOCK"] != "",
-		WarpIPv6Disable:         env["WARP_IPV6_DISABLE"] != "",
-		WarpIPv4Disable:         env["WARP_IPV4_DISABLE"] != "",
 		DefaultGateway:          defaultGateway,
 		ExtraRoutes:             extraRoutes,
+		WarpUnderlayGateway:     underlayGateway,
 		LocalCIDRs:              localCIDRs,
 		LocalDNS:                localDNS,
 		LocalDomains:            localDomains,
@@ -1091,12 +1095,15 @@ func ParseEnvironment(env map[string]string) (Config, error) {
 		LogStartupSummary:       logStartupSummary,
 		LogStateChangesOnly:     logStateChangesOnly,
 		LogComponents:           logComponents,
-		WGBootstrapConf:         env["WG_BOOTSTRAP_CONF"],
 	}
 	if err := parseRuntimeExtras(env, &cfg); err != nil {
 		return Config{}, err
 	}
 	cfg.Hev, err = parseHevConfig(env)
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.HFPZAuth, err = ParseHFPZCredentials(env)
 	if err != nil {
 		return Config{}, err
 	}
@@ -1118,34 +1125,41 @@ func validateWarpTransport(env map[string]string, cfg *Config) error {
 		return err
 	}
 	if cfg.Hev.Enabled && transport == TransportNone {
-		return errors.New("HEV_ENABLED requires an active WARP or WireGuard transport")
+		const reason = "HEV_ENABLED requires an active WARP or WireGuard transport"
+		return invalidSetting(hevEnabledEnv, reason, errors.New(reason))
 	}
 	if cfg.WarpModeExplicit && transport != TransportWARP {
-		return errWARPModeRequiresWARP
+		return invalidSetting("WARP_MODE", errWARPModeRequiresWARP.Error(), errWARPModeRequiresWARP)
 	}
 	if transport != TransportWARP {
-		// WARP-specific settings are ignored when WARP is disabled so switching
-		// to WireGuard-only or safe-disabled neither fails on stale warp.* keys
-		// nor leaks WARP behavior (like L4 sinkhole blocking or IPv6 disable).
-		cfg.WarpTunnelProtocol = ""
-		cfg.WarpAggressiveRecovery = false
-		cfg.WarpStatsLogDisable = false
-		cfg.WarpL4StatsBlock = false
-		cfg.WarpIPv6Disable = false
-		cfg.WarpIPv4Disable = false
-		cfg.DebugEnableQLog = false
-		cfg.RegisterWhenMDMExists = false
-		cfg.WGSyncInterval = 0
+		// WARP-specific settings are not even parsed when WARP is disabled, so
+		// switching to WireGuard-only or safe-disabled neither fails on stale
+		// warp.* keys nor leaks WARP behavior (like L4 sinkhole blocking).
 		return nil
+	}
+	for _, flag := range [...]struct {
+		key string
+		dst *bool
+	}{
+		{"REGISTER_WHEN_MDM_EXISTS", &cfg.RegisterWhenMDMExists},
+		{"CACHE_FLUSH", &cfg.CacheFlush},
+		{"CACHE_FLUSH_ALWAYS", &cfg.CacheFlushAlways},
+		{"DEBUG_ENABLE_QLOG", &cfg.DebugEnableQLog},
+		{"WARP_STATS_LOG_DISABLE", &cfg.WarpStatsLogDisable},
+		{"WARP_L4_STATS_BLOCK", &cfg.WarpL4StatsBlock},
+		{"WARP_IPV6_DISABLE", &cfg.WarpIPv6Disable},
+		{"WARP_IPV4_DISABLE", &cfg.WarpIPv4Disable},
+	} {
+		if *flag.dst, err = parseEnvBool(flag.key, env[flag.key], false); err != nil {
+			return err
+		}
+	}
+	if cfg.CacheFlushAlwaysTime, err = parseCacheFlushAlwaysTime(env["CACHE_FLUSH_ALWAYS_TIME"]); err != nil {
+		return err
 	}
 	if cfg.WarpIPv4Disable && cfg.WarpIPv6Disable {
 		return errWarpIPFamilyConflict
 	}
-	syncInterval, err := parseWGSyncInterval(env["WG_SYNC_INTERVAL"])
-	if err != nil {
-		return err
-	}
-	cfg.WGSyncInterval = syncInterval
 	warpTunnelProtocol, err := ParseWarpTunnelProtocol(env["WARP_TUNNEL_PROTOCOL"])
 	if err != nil {
 		return err
@@ -1281,11 +1295,11 @@ type parsedLoggingEnv struct {
 
 func parseLoggingEnv(env map[string]string) (parsedLoggingEnv, error) {
 	if _, err := logging.ParseLevel(env["LOG_LEVEL"]); err != nil {
-		return parsedLoggingEnv{}, fmt.Errorf("parse LOG_LEVEL: %w", err)
+		return parsedLoggingEnv{}, invalidSetting("LOG_LEVEL", "use debug, info, warn or error", fmt.Errorf("parse LOG_LEVEL: %w", err))
 	}
 	source, err := logging.ParseSource(env["LOG_SOURCE"])
 	if err != nil {
-		return parsedLoggingEnv{}, fmt.Errorf("parse LOG_SOURCE: %w", err)
+		return parsedLoggingEnv{}, invalidSetting("LOG_SOURCE", "use true, false, 1 or 0", fmt.Errorf("parse LOG_SOURCE: %w", err))
 	}
 	includeDisabled, err := parseOptionalBoolEnv(env["LOG_INCLUDE_DISABLED"], "LOG_INCLUDE_DISABLED")
 	if err != nil {
@@ -1339,18 +1353,6 @@ func cloneStringMap(values map[string]string) map[string]string {
 	return cloned
 }
 
-func validLogComponentName(name string) bool {
-	if name == "" {
-		return false
-	}
-	for _, r := range name {
-		if (r < 'a' || r > 'z') && (r < '0' || r > '9') && r != '_' {
-			return false
-		}
-	}
-	return true
-}
-
 func parseLogComponents(env map[string]string) (map[string]string, error) {
 	const prefix = "LOG_COMPONENT_"
 	levels := make(map[string]string)
@@ -1359,12 +1361,12 @@ func parseLogComponents(env map[string]string) (map[string]string, error) {
 			continue
 		}
 		name := strings.ToLower(strings.TrimPrefix(key, prefix))
-		if !validLogComponentName(name) {
-			return nil, fmt.Errorf("invalid %s component name", key)
+		if !logging.ValidComponent(logging.Component(name)) {
+			return nil, invalidSetting(key, "unknown logging component", fmt.Errorf("invalid %s component name", key))
 		}
 		level, err := logging.ParseLevel(raw)
 		if err != nil {
-			return nil, fmt.Errorf("invalid %s: %w", key, err)
+			return nil, invalidSetting(key, "use debug, info, warn or error", fmt.Errorf("invalid %s: %w", key, err))
 		}
 		levels[name] = strings.ToLower(logging.FormatLevel(level))
 	}
@@ -1377,7 +1379,7 @@ func parseGostAccessLogLevel(raw string) (string, error) {
 	case "", "debug", "info", "warn", "off":
 		return level, nil
 	default:
-		return "", &envConfigError{key: "GOST_ACCESS_LOG_LEVEL", err: fmt.Errorf("%w %q: use debug, info, warn, off, or empty", errInvalidGostAccessLogLevel, raw)}
+		return "", invalidSetting("GOST_ACCESS_LOG_LEVEL", "use debug, info, warn, off, or empty", fmt.Errorf("%w %q: use debug, info, warn, off, or empty", errInvalidGostAccessLogLevel, raw))
 	}
 }
 
@@ -1388,7 +1390,7 @@ func parseOptionalHTTPURL(key, raw string) (string, error) {
 	}
 	parsed, err := url.Parse(trimmed)
 	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Hostname() == "" || parsed.User != nil {
-		return "", &envConfigError{key: key, err: fmt.Errorf("invalid %s: %w", key, errInvalidProbeURL)}
+		return "", invalidSetting(key, errInvalidProbeURL.Error(), fmt.Errorf("invalid %s: %w", key, errInvalidProbeURL))
 	}
 	return trimmed, nil
 }
@@ -1422,7 +1424,7 @@ func parseWANProbeConfig(env map[string]string) (WANProbeConfig, error) {
 		return WANProbeConfig{}, err
 	}
 	if roundTimeout < timeout {
-		return WANProbeConfig{}, &envConfigError{key: "WAN_PROBE_ROUND_TIMEOUT", err: errInvalidWANProbeRoundTimeout}
+		return WANProbeConfig{}, invalidSetting("WAN_PROBE_ROUND_TIMEOUT", errInvalidWANProbeRoundTimeout.Error(), errInvalidWANProbeRoundTimeout)
 	}
 	targets, err := parseWANProbeTargets(env["WAN_PROBE_TARGETS"])
 	if err != nil {
@@ -1434,7 +1436,7 @@ func parseWANProbeConfig(env map[string]string) (WANProbeConfig, error) {
 		return WANProbeConfig{}, err
 	}
 	if quorum > len(targets) {
-		return WANProbeConfig{}, &envConfigError{key: "WAN_PROBE_QUORUM", err: fmt.Errorf("%w (%d > %d)", errInvalidWANProbeQuorum, quorum, len(targets))}
+		return WANProbeConfig{}, invalidSetting("WAN_PROBE_QUORUM", errInvalidWANProbeQuorum.Error(), fmt.Errorf("%w (%d > %d)", errInvalidWANProbeQuorum, quorum, len(targets)))
 	}
 	failThresh, err := parseResolvInt(env["WAN_PROBE_FAILURE_THRESHOLD"], DefaultWANProbeFailureThreshold, minWANProbeThreshold, maxWANProbeThreshold, "WAN_PROBE_FAILURE_THRESHOLD")
 	if err != nil {
@@ -1466,10 +1468,10 @@ func parseWANProbeTargets(raw string) ([]string, error) {
 	for _, part := range parts {
 		canonical, err := parseSingleWANProbeTarget(part)
 		if err != nil {
-			return nil, &envConfigError{key: "WAN_PROBE_TARGETS", err: err}
+			return nil, err
 		}
 		if _, dup := seen[canonical]; dup {
-			return nil, &envConfigError{key: "WAN_PROBE_TARGETS", err: fmt.Errorf("%w: %w: %q", errInvalidWANProbeTarget, errWANProbeDuplicateTarget, canonical)}
+			return nil, invalidSetting("WAN_PROBE_TARGETS", errWANProbeDuplicateTarget.Error(), fmt.Errorf("%w: %w: %q", errInvalidWANProbeTarget, errWANProbeDuplicateTarget, canonical))
 		}
 		seen[canonical] = struct{}{}
 		targets = append(targets, canonical)
@@ -1481,18 +1483,18 @@ func parseSingleWANProbeTarget(raw string) (string, error) {
 	item := strings.TrimSpace(raw)
 	ap, err := netip.ParseAddrPort(item)
 	if err != nil {
-		return "", fmt.Errorf("%w: %q", errInvalidWANProbeTarget, item)
+		return "", invalidSetting("WAN_PROBE_TARGETS", errInvalidWANProbeTarget.Error(), fmt.Errorf("%w: %q", errInvalidWANProbeTarget, item))
 	}
 	addr := ap.Addr()
 	if isNonPublicWANProbeIP(addr) {
-		return "", fmt.Errorf("%w: %w: %q", errInvalidWANProbeTarget, errWANProbeNonPublicTarget, item)
+		return "", invalidSetting("WAN_PROBE_TARGETS", errWANProbeNonPublicTarget.Error(), fmt.Errorf("%w: %w: %q", errInvalidWANProbeTarget, errWANProbeNonPublicTarget, item))
 	}
 	if ap.Port() != 443 {
-		return "", fmt.Errorf("%w: %w: %q", errInvalidWANProbeTarget, errWANProbeDisallowedPort, item)
+		return "", invalidSetting("WAN_PROBE_TARGETS", errWANProbeDisallowedPort.Error(), fmt.Errorf("%w: %w: %q", errInvalidWANProbeTarget, errWANProbeDisallowedPort, item))
 	}
 	canonical := ap.String()
 	if !isAllowedV1WANProbeTarget(canonical) {
-		return "", fmt.Errorf("%w: %w: %q", errInvalidWANProbeTarget, errWANProbeDisallowedTarget, item)
+		return "", invalidSetting("WAN_PROBE_TARGETS", errWANProbeDisallowedTarget.Error(), fmt.Errorf("%w: %w: %q", errInvalidWANProbeTarget, errWANProbeDisallowedTarget, item))
 	}
 	return canonical, nil
 }
@@ -1510,31 +1512,22 @@ func isAllowedV1WANProbeTarget(canonical string) bool {
 	return false
 }
 
-func parseWGSyncInterval(raw string) (time.Duration, error) {
+// DefaultCacheFlushAlwaysTime is the minimum gap between two flushes of
+// CacheFlushAlways.
+const DefaultCacheFlushAlwaysTime = time.Hour
+
+func parseCacheFlushAlwaysTime(raw string) (time.Duration, error) {
+	minTime, maxTime := time.Minute, 30*24*time.Hour
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
-		return defaultWGSyncInterval, nil
+		return DefaultCacheFlushAlwaysTime, nil
 	}
-	unit := trimmed[len(trimmed)-1:]
-	num, err := strconv.Atoi(trimmed[:len(trimmed)-1])
-	if err != nil || num <= 0 {
-		return 0, fmt.Errorf("invalid WG_SYNC_INTERVAL %q: %w", raw, errWGSyncIntervalFormat)
+	d, err := time.ParseDuration(trimmed)
+	if err != nil || d < minTime || d > maxTime {
+		reason := fmt.Sprintf("use a Go duration such as 30m or 2h within [%s, %s]", minTime, maxTime)
+		return 0, invalidSetting("CACHE_FLUSH_ALWAYS_TIME", reason, fmt.Errorf("invalid CACHE_FLUSH_ALWAYS_TIME %q: %s", raw, reason))
 	}
-	var unitDuration time.Duration
-	switch unit {
-	case "m":
-		unitDuration = time.Minute
-	case "h":
-		unitDuration = time.Hour
-	case "d":
-		unitDuration = 24 * time.Hour
-	default:
-		return 0, fmt.Errorf("invalid WG_SYNC_INTERVAL %q: %w", raw, errWGSyncIntervalFormat)
-	}
-	if int64(num) > int64(maxWGSyncInterval/unitDuration) {
-		return 0, fmt.Errorf("%w %q: must be within [%s, %s]", errWGSyncIntervalRange, raw, minWGSyncInterval, maxWGSyncInterval)
-	}
-	return time.Duration(num) * unitDuration, nil
+	return d, nil
 }
 
 func parseSleep(raw string) (time.Duration, error) {
@@ -1543,16 +1536,16 @@ func parseSleep(raw string) (time.Duration, error) {
 	}
 	if seconds, err := strconv.ParseFloat(strings.TrimSpace(raw), 64); err == nil {
 		if math.IsNaN(seconds) || math.IsInf(seconds, 0) {
-			return 0, errWARPSleepFinite
+			return 0, invalidSetting("WARP_SLEEP", errWARPSleepFinite.Error(), errWARPSleepFinite)
 		}
 		if seconds < minWarpSleep.Seconds() || seconds > maxWarpSleep.Seconds() {
-			return 0, fmt.Errorf("%w: must be within [%s, %s]", errWARPSleepRange, minWarpSleep, maxWarpSleep)
+			return 0, invalidSetting("WARP_SLEEP", fmt.Sprintf("must be within [%s, %s]", minWarpSleep, maxWarpSleep), fmt.Errorf("%w: must be within [%s, %s]", errWARPSleepRange, minWarpSleep, maxWarpSleep))
 		}
 		return time.Duration(seconds * float64(time.Second)), nil
 	}
 	d, err := time.ParseDuration(strings.TrimSpace(raw))
 	if err != nil || d < minWarpSleep || d > maxWarpSleep {
-		return 0, fmt.Errorf("invalid WARP_SLEEP %q: use seconds or a Go duration within [%s, %s]", raw, minWarpSleep, maxWarpSleep)
+		return 0, invalidSetting("WARP_SLEEP", fmt.Sprintf("use seconds or a Go duration within [%s, %s]", minWarpSleep, maxWarpSleep), fmt.Errorf("invalid WARP_SLEEP %q: use seconds or a Go duration within [%s, %s]", raw, minWarpSleep, maxWarpSleep))
 	}
 	return d, nil
 }
@@ -1571,7 +1564,7 @@ func parseLocalNetworkKnobs(env map[string]string) (cidrs, dns, domains []string
 		return nil, nil, nil, "", err
 	}
 	if len(domains) > 0 && len(dns) == 0 {
-		return nil, nil, nil, "", errLocalDomainsRequiresDNS
+		return nil, nil, nil, "", invalidSetting("WDNS_LOCAL_DOMAINS", "requires WDNS_LOCAL_DNS", errLocalDomainsRequiresDNS)
 	}
 	probeName, err = ParseLocalProbeName(env["WDNS_LOCAL_PROBE_NAME"])
 	if err != nil {
@@ -1582,14 +1575,13 @@ func parseLocalNetworkKnobs(env map[string]string) (cidrs, dns, domains []string
 
 func (c Config) Redacted() RedactedConfig {
 	return RedactedConfig{
-		WarpSleep: c.WarpSleep, WarpAggressiveRecovery: c.WarpAggressiveRecovery, LicenseKey: c.LicenseKey.String(), GostArgs: NewSecret(c.GostArgs).String(),
+		WarpUnderlayGateway: c.WarpUnderlayGateway,
+		WarpSleep:           c.WarpSleep, WarpAggressiveRecovery: c.WarpAggressiveRecovery, LicenseKey: c.LicenseKey.String(), GostArgs: NewSecret(c.GostArgs).String(),
 		GostEnabled:  c.GostEnabled,
 		Hev:          c.Hev,
 		GostProxyURL: NewSecret(c.GostProxyURL).String(), GostAccessLogLevel: c.GostAccessLogLevel, GostNoiseLogDisable: c.GostNoiseLogDisable, ReadinessEnabled: c.ReadinessEnabled,
-		RegisterWhenMDMExists: c.RegisterWhenMDMExists, BetaFixHostConnectivity: c.BetaFixHostConnectivity,
+		RegisterWhenMDMExists: c.RegisterWhenMDMExists, CacheFlush: c.CacheFlush, CacheFlushAlways: c.CacheFlushAlways, CacheFlushAlwaysTime: c.CacheFlushAlwaysTime.String(), BetaFixHostConnectivity: c.BetaFixHostConnectivity,
 		WarpEnableNAT: c.WarpEnableNAT, DebugEnableQLog: c.DebugEnableQLog, WarpStatsLogDisable: c.WarpStatsLogDisable, WarpL4StatsBlock: c.WarpL4StatsBlock, WarpIPv6Disable: c.WarpIPv6Disable, WarpIPv4Disable: c.WarpIPv4Disable, KnotWorkerLogFile: c.KnotWorkerLogFile, KnotSupervisorLogFile: c.KnotSupervisorLogFile, KnotListenInterfaces: append([]string(nil), c.KnotListenInterfaces...), DefaultGateway: c.DefaultGateway, ExtraRoutes: append([]ExtraRoute(nil), c.ExtraRoutes...), LocalCIDRs: append([]string(nil), c.LocalCIDRs...), LocalDNS: append([]string(nil), c.LocalDNS...), LocalDomains: append([]string(nil), c.LocalDomains...), LocalProbeName: c.LocalProbeName, LocalProbeURL: NewSecret(c.LocalProbeURL).String(), DisableMLDSAProof: c.DisableMLDSAProof, MLDSAProofName: c.MLDSAProofName, DNSSECCanaryPositiveName: c.DNSSECCanaryPositiveName, DNSSECCanaryNegativeName: c.DNSSECCanaryNegativeName, DNSSECCanaryReadiness: c.DNSSECCanaryReadiness, ResolvDebounce: c.ResolvDebounce, ResolvMaxWait: c.ResolvMaxWait, ResolvFlapMax: c.ResolvFlapMax, ResolvFlapWindow: c.ResolvFlapWindow, ResolvFlapCooldown: c.ResolvFlapCooldown, ResolvAcceptedAddrs: append([]string(nil), c.ResolvAcceptedAddrs...), LogLevel: c.LogLevel, LogSource: c.LogSource, LogIncludeDisabled: c.LogIncludeDisabled, LogStartupSummary: c.LogStartupSummary, LogStateChangesOnly: c.LogStateChangesOnly, LogComponents: cloneStringMap(c.LogComponents),
-		WGBootstrapConf:          c.WGBootstrapConf,
-		WGSyncInterval:           c.WGSyncInterval,
 		KresdEnabled:             c.KresdEnabled,
 		DnsproxyEnabled:          c.DnsproxyEnabled,
 		DnsproxyListenInterfaces: append([]string(nil), c.DnsproxyListenInterfaces...),
@@ -1605,6 +1597,7 @@ func (c Config) Redacted() RedactedConfig {
 }
 
 type RedactedConfig struct {
+	WarpUnderlayGateway      string
 	WarpSleep                time.Duration
 	WarpAggressiveRecovery   bool
 	LicenseKey               string
@@ -1616,6 +1609,9 @@ type RedactedConfig struct {
 	Hev                      HevConfig
 	ReadinessEnabled         bool
 	RegisterWhenMDMExists    bool
+	CacheFlush               bool
+	CacheFlushAlways         bool
+	CacheFlushAlwaysTime     string
 	BetaFixHostConnectivity  bool
 	WarpEnableNAT            bool
 	DebugEnableQLog          bool
@@ -1650,8 +1646,6 @@ type RedactedConfig struct {
 	LogStartupSummary        bool
 	LogStateChangesOnly      bool
 	LogComponents            map[string]string
-	WGBootstrapConf          string
-	WGSyncInterval           time.Duration
 	KresdEnabled             bool
 	DnsproxyEnabled          bool
 	DnsproxyListenInterfaces []string

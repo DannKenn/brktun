@@ -51,9 +51,6 @@ const (
 	// and degrades readiness. A single transient probe timeout is absorbed within
 	// one recovery tick; consecutive failures across ticks trip readiness.
 	DefaultGostProxyFailureThreshold = 2
-	// defaultWGSyncInterval bounds how often the recovery loop inspects
-	// the wg0.conf path for user swaps when the config leaves it unset.
-	defaultWGSyncInterval = appconfig.DefaultWGSyncInterval
 	// Mutation retry budget defaults: five connect attempts inside ten
 	// minutes, spaced from ten seconds up to two minutes. The passive grace
 	// stays the floor; the growing backoff only extends it after failures.
@@ -207,6 +204,12 @@ type daemonSocketReporter interface {
 	DaemonSocketPath() string
 }
 
+// licenseReader is implemented by CLI adapters that can report the license of a
+// persisted registration.
+type licenseReader interface {
+	RegisteredLicense(ctx context.Context) (string, error)
+}
+
 type tunnelProtocolSetter interface {
 	SetTunnelProtocol(ctx context.Context, protocol string) (supervisor.CommandResult, error)
 }
@@ -244,7 +247,6 @@ type ControllerConfig struct {
 	DnsproxyEnabled     bool
 	EgressPolicy        EgressApplier
 	BootstrapPolicy     EgressApplier
-	BootstrapWGPolicy   EgressApplier
 	Routes              netpath.RouteApplier
 	PolicyVerifier      PolicyVerifier
 	Stub                dns.StubResolver
@@ -257,7 +259,15 @@ type ControllerConfig struct {
 	DataPlane           contracts.Probe
 	ProxyDataPlane      contracts.Probe
 	LicenseKey          string
-	WANRecovery         netpath.WANRecoveryConfig
+	// CacheFlusher clears WARP state when the tunnel stays unhealthy.
+	// CacheFlush waits for the retry budget and flushes at most once per
+	// hour; CacheFlushAlways replaces a reconnect escalation at most once per
+	// CacheFlushAlwaysTime.
+	CacheFlusher         CacheFlusher
+	CacheFlush           bool
+	CacheFlushAlways     bool
+	CacheFlushAlwaysTime time.Duration
+	WANRecovery          netpath.WANRecoveryConfig
 
 	// GostBackoff.Attempts is the crash-loop alert threshold, not a retry limit.
 	// Zero values select the default 1s–30s backoff and five-failure alert.
@@ -339,12 +349,9 @@ type ControllerConfig struct {
 	// the shared level var on every recovery pass; nil disables the watch
 	// (hermetic configs stay quiet).
 	LogLevelWatch *logging.LevelWatch
-	// WireGuard manages the wg0 interface when WG_BOOTSTRAP_CONF is set.
-	// nil disables WireGuard mode; existing behavior is unchanged.
+	// WireGuard manages the wg0 interface of the wireguard transport and must
+	// be nil in every other mode.
 	WireGuard wireguard.WireGuardBringer
-	// WGSyncInterval bounds how often the recovery loop inspects the
-	// wg0.conf path for user swaps; zero selects defaultWGSyncInterval.
-	WGSyncInterval time.Duration
 	// Transport selects the lifecycle: warp (zero value, the original
 	// behaviour), wireguard or none. NewController rejects dependency sets
 	// that contradict the mode (e.g. warp-svc starters in wireguard mode).
@@ -422,6 +429,7 @@ type Controller struct {
 	gostProxyDegradedLogAt    time.Time
 	kresdAttempts             int
 	kresdLastStart            time.Time
+	kresdLastAttempt          time.Time
 	canaryRunning             bool
 	canaryCancel              context.CancelFunc
 	canaryWG                  sync.WaitGroup
@@ -484,10 +492,6 @@ type Controller struct {
 	// localProbeFailed latches WDNS_LOCAL_PROBE_NAME failures so steady
 	// failure rounds demote from WARN to DEBUG until recovery. Guarded by mu.
 	localProbeFailed bool
-	// wgConfHash/wgLastSync own the wg0.conf swap watch across recovery
-	// ticks. Guarded by mu; nil hash inspects on the first due tick.
-	wgConfHash []byte
-	wgLastSync time.Time
 	// wireguard transport lifecycle state (wireguard mode only): the bringer
 	// narrowed at construction, the last validated peer plan, the degraded
 	// latch and the repair backoff ledger. Guarded by mu.
@@ -729,7 +733,7 @@ func (c *Controller) Start(ctx context.Context) ([]contracts.Event, error) {
 // startWarpTransport is the original WARP startup sequence, unchanged.
 func (c *Controller) startWarpTransport(ctx context.Context) ([]contracts.Event, error) {
 	var events []contracts.Event
-	if err := c.applyStartupRoutes(ctx); err != nil {
+	if err := c.applyRoutes(ctx); err != nil {
 		return nil, err
 	}
 	// Bootstrap-scope egress policy is applied FIRST, before any child
@@ -738,12 +742,8 @@ func (c *Controller) startWarpTransport(ctx context.Context) ([]contracts.Event,
 	// WARP data-plane readiness (see below). Nothing is running yet, so a
 	// load failure is returned directly without aborting supervised
 	// children.
-	bootstrapPolicy := c.config.BootstrapPolicy
-	if c.config.BootstrapWGPolicy != nil {
-		bootstrapPolicy = c.config.BootstrapWGPolicy
-	}
-	if bootstrapPolicy != nil {
-		if err := bootstrapPolicy.ApplyEgressPolicy(ctx); err != nil {
+	if c.config.BootstrapPolicy != nil {
+		if err := c.config.BootstrapPolicy.ApplyEgressPolicy(ctx); err != nil {
 			failure := fmt.Errorf("apply bootstrap egress policy: %w", err)
 			return []contracts.Event{{Type: contracts.EventEgressPolicyApplied, Detail: "bootstrap", Err: failure}}, failure
 		}
@@ -751,13 +751,6 @@ func (c *Controller) startWarpTransport(ctx context.Context) ([]contracts.Event,
 		c.strictActive = false
 		c.mu.Unlock()
 		events = append(events, contracts.Event{Type: contracts.EventEgressPolicyApplied, Detail: "bootstrap"})
-	}
-	if c.config.WireGuard != nil {
-		if err := c.config.WireGuard.BringUp(ctx); err != nil {
-			failure := fmt.Errorf("%w: %w", errBringUpWireGuard, err)
-			return append(events, contracts.Event{Type: contracts.EventRecoveryObserved, Detail: "wireguard bring-up failed", Err: failure}), failure
-		}
-		c.logWireGuardLifted(ctx)
 	}
 	// Sandbox-local DNS stub comes next, before any network daemon: it
 	// prepares the dummy address, serves public-only forwarding, proves
@@ -815,6 +808,7 @@ func (c *Controller) startWarpTransport(ctx context.Context) ([]contracts.Event,
 	events, err = c.runControlPhase(ctx, obs, events)
 	if err != nil {
 		c.abortStartup(ctx)
+		c.flushAfterFailedStart(ctx, obs, err)
 		return events, err
 	}
 	if c.config.Kresd != nil {
@@ -1329,12 +1323,27 @@ func (c *Controller) handleFailedRecoveredKresdStart(ctx context.Context, events
 	c.kresd = nil
 	c.kresdExited = true
 	c.kresdExitReported = true
+	// It never served, so it neither counts as a stable run nor dates the backoff.
+	c.kresdLastStart = time.Time{}
+	c.kresdLastAttempt = c.now()
 	c.mu.Unlock()
 	if errors.Is(err, context.Canceled) && (ctx.Err() != nil || c.isStopped()) {
 		return nil, fmt.Errorf("recovered resolver verification canceled: %w", ctx.Err())
 	}
 	err = errors.Join(err, stopErr)
 	return append(events, contracts.Event{Type: exhaustedType, Detail: kresdRetryableDetail, Err: err}), nil
+}
+
+// kresdBudgetExhausted reports a spent restart budget still cooling down. A
+// spent budget slows restarts to one per cooldown rather than ending them: the
+// operator may repair the configuration at any time.
+func (c *Controller) kresdBudgetExhausted(attempt int, since time.Time) bool {
+	budget := c.config.KresdBackoff
+	cooldown := budget.Maximum
+	if cooldown <= 0 {
+		cooldown = recovery.DefaultMaximumBackoff
+	}
+	return budget.Attempts > 0 && attempt >= budget.Attempts && c.now().Sub(since) < cooldown
 }
 
 func (c *Controller) recoverKresd(ctx context.Context, wanAvailable bool) ([]contracts.Event, error) {
@@ -1361,6 +1370,12 @@ func (c *Controller) recoverKresd(ctx context.Context, wanAvailable bool) ([]con
 		lastStart = time.Time{}
 	}
 	delay := c.config.KresdBackoff.Delay(attempt)
+	// Restart spacing is measured from whichever happened last: the start of a
+	// resolver that has since died, or a failed restart attempt.
+	since := lastStart
+	if c.kresdLastAttempt.After(since) {
+		since = c.kresdLastAttempt
+	}
 	c.mu.Unlock()
 	if !exited {
 		return nil, nil
@@ -1391,7 +1406,7 @@ func (c *Controller) recoverKresd(ctx context.Context, wanAvailable bool) ([]con
 		return []contracts.Event{exitEvent}, nil
 	}
 	exitEvent.Detail += cause
-	if c.config.KresdBackoff.Attempts > 0 && attempt >= c.config.KresdBackoff.Attempts {
+	if c.kresdBudgetExhausted(attempt, since) {
 		err := errors.New(title + " recovery budget exhausted")
 		c.mu.Lock()
 		c.kresdExitReported = true
@@ -1402,7 +1417,7 @@ func (c *Controller) recoverKresd(ctx context.Context, wanAvailable bool) ([]con
 		}
 		return []contracts.Event{exitEvent, {Type: ev.recoveryExhausted, Err: err}}, err
 	}
-	if delay > 0 && !lastStart.IsZero() && c.now().Sub(lastStart) < delay {
+	if delay > 0 && !since.IsZero() && c.now().Sub(since) < delay {
 		if alreadyReported {
 			return []contracts.Event{{Type: contracts.EventRecoveryObserved, Detail: title + " recovery backoff"}}, nil
 		}
@@ -1416,8 +1431,10 @@ func (c *Controller) recoverKresd(ctx context.Context, wanAvailable bool) ([]con
 	kresd, err := c.config.Kresd.StartKresd(context.WithoutCancel(ctx))
 	c.mu.Lock()
 	c.kresdAttempts++
+	c.kresdLastAttempt = c.now()
 	if err != nil || kresd == nil {
 		c.kresdExitReported = true
+		c.kresdLastStart = time.Time{}
 	}
 	c.mu.Unlock()
 	if err != nil {
@@ -1459,23 +1476,28 @@ func (c *Controller) recoverKresd(ctx context.Context, wanAvailable bool) ([]con
 	return events, nil
 }
 
+// logWireGuardLifted reports the live peer endpoint and tunnel addresses,
+// falling back to the validated plan's endpoint when status is unavailable.
 func (c *Controller) logWireGuardLifted(ctx context.Context) {
-	endpoint, addrs := c.wireguardPeerFields(ctx)
+	c.mu.Lock()
+	plan := c.wgPlan
+	c.mu.Unlock()
+	var endpoint string
+	var addrs []string
+	if plan.PeerIP != "" {
+		endpoint = net.JoinHostPort(plan.PeerIP, plan.PeerPort)
+	}
+	if status, err := c.wg.Status(ctx); err == nil {
+		if status.PeerEndpoint != "" {
+			endpoint = status.PeerEndpoint
+		}
+		addrs = status.Addresses
+	}
 	logging.EmitSkip(ctx, c.config.Logger, slog.LevelInfo, 1, logging.Record{
 		Component: logging.ComponentWireGuard,
 		Action:    logging.EventWireGuardInitialized,
 		Outcome:   logging.OutcomeSuccess,
 		Message:   "WireGuard interface brought up",
-		Attrs:     wireguardPeerAttrs(endpoint, addrs),
-	})
-}
-
-func (c *Controller) logWireGuardRetired(ctx context.Context, endpoint string, addrs []string) {
-	logging.EmitSkip(ctx, c.config.Logger, slog.LevelInfo, 1, logging.Record{
-		Component: logging.ComponentWireGuard,
-		Action:    logging.EventWireGuardRetired,
-		Outcome:   logging.OutcomeSuccess,
-		Message:   "WireGuard bootstrap interface retired",
 		Attrs:     wireguardPeerAttrs(endpoint, addrs),
 	})
 }
@@ -1493,52 +1515,6 @@ func wireguardPeerAttrs(endpoint string, addrs []string) []slog.Attr {
 		attrs = append(attrs, slog.Attr{Key: "peer", Value: slog.GroupValue(peerAttrs...)})
 	}
 	return attrs
-}
-
-func (c *Controller) wireguardPeerFields(ctx context.Context) (endpoint string, addrs []string) {
-	wg := c.config.WireGuard
-	if wg == nil {
-		return "", nil
-	}
-	endpoint = wireguardPeerEndpoint(wg)
-	if st, ok := wireguardStatus(ctx, wg); ok {
-		if st.PeerEndpoint != "" {
-			endpoint = st.PeerEndpoint
-		}
-		addrs = append([]string(nil), st.Addresses...)
-	}
-	return endpoint, addrs
-}
-
-func wireguardPeerEndpoint(wg wireguard.WireGuardBringer) string {
-	pp, ok := wg.(interface {
-		PeerEndpoint() (string, string, error)
-	})
-	if !ok {
-		return ""
-	}
-	ip, port, err := pp.PeerEndpoint()
-	if err != nil || ip == "" {
-		return ""
-	}
-	if port == "" {
-		return ip
-	}
-	return net.JoinHostPort(ip, port)
-}
-
-func wireguardStatus(ctx context.Context, wg wireguard.WireGuardBringer) (wireguard.WGStatus, bool) {
-	sp, ok := wg.(interface {
-		Status(ctx context.Context) (wireguard.WGStatus, error)
-	})
-	if !ok {
-		return wireguard.WGStatus{}, false
-	}
-	st, err := sp.Status(ctx)
-	if err != nil {
-		return wireguard.WGStatus{}, false
-	}
-	return st, true
 }
 
 func (c *Controller) probeGostProxy(ctx context.Context) (contracts.ProbeResult, error) {
@@ -1721,8 +1697,16 @@ func (c *Controller) mutate(ctx context.Context, obs RegistrationObservation) ([
 			events = append(events, contracts.Event{Type: contracts.EventLicenseApplied})
 		}
 	}
-	connectDecision := connection.Decide(connection.Inputs{RegJSONExists: obs.State == RegistrationPersisted, RegistrationSuccess: registered, MDMManaged: obs.MDMExists})
-	if connectDecision.Connect || obs.State == RegistrationPersisted {
+	persisted := obs.State == RegistrationPersisted
+	if persisted && obs.LicenseConfigured && (!obs.MDMExists || obs.RegisterWhenMDMExists) {
+		applied, err := c.applyChangedLicense(ctx)
+		events = append(events, applied...)
+		if err != nil {
+			return events, err
+		}
+	}
+	inputs := connection.Inputs{RegJSONExists: persisted, RegistrationSuccess: registered, MDMManaged: obs.MDMExists}
+	if persisted || connection.Decide(inputs).Connect {
 		qlogCtx, cancel := context.WithTimeout(ctx, c.mutationTimeout())
 		_, qlogErr := c.config.CLI.SetQLog(qlogCtx, c.config.DebugEnableQLog)
 		cancel()
@@ -1740,7 +1724,13 @@ func (c *Controller) mutate(ctx context.Context, obs RegistrationObservation) ([
 			return events, err
 		}
 	}
-	if connectDecision.Connect {
+	if persisted {
+		// Only a positively observed Disconnected triggers connect; an unreadable
+		// status is reported by the readiness gate that follows.
+		status, _, err := c.config.CLI.ReadStatus(ctx)
+		inputs.Disconnected = err == nil && status == warp.StatusDisconnected
+	}
+	if connection.Decide(inputs).Connect {
 		mutationCtx, cancel := context.WithTimeout(ctx, c.mutationTimeout())
 		_, err := c.config.CLI.Connect(mutationCtx)
 		cancel()
@@ -1751,6 +1741,29 @@ func (c *Controller) mutate(ctx context.Context, obs RegistrationObservation) ([
 		events = append(events, contracts.Event{Type: contracts.EventConnected})
 	}
 	return events, nil
+}
+
+// applyChangedLicense attaches the configured license to a persisted
+// registration that carries a different one.
+func (c *Controller) applyChangedLicense(ctx context.Context) ([]contracts.Event, error) {
+	reader, ok := c.config.CLI.(licenseReader)
+	if !ok {
+		return nil, nil
+	}
+	mutationCtx, cancel := context.WithTimeout(ctx, c.mutationTimeout())
+	defer cancel()
+	current, err := reader.RegisteredLicense(mutationCtx)
+	if err == nil {
+		if current == "" || current == c.config.LicenseKey {
+			return nil, nil
+		}
+		_, err = c.config.CLI.ApplyLicense(mutationCtx, c.config.LicenseKey)
+	}
+	if err != nil {
+		err = fmt.Errorf("apply changed WARP license: %w", err)
+		return []contracts.Event{{Type: contracts.EventLicenseApplied, Err: err, Code: contracts.CodeLicenseApply}}, err
+	}
+	return []contracts.Event{{Type: contracts.EventLicenseApplied}}, nil
 }
 
 func (c *Controller) setWarpMode(ctx context.Context) error {
@@ -1790,7 +1803,7 @@ func (c *Controller) setWarpMode(ctx context.Context) error {
 func (c *Controller) setWarpTunnelProtocol(ctx context.Context) error {
 	c.mu.Lock()
 	proto := c.config.WarpTunnelProtocol
-	protoApplied := c.warpTunnelProtocolApplied || proto == ""
+	protoApplied := c.warpTunnelProtocolApplied
 	c.mu.Unlock()
 	if protoApplied {
 		return nil
@@ -1799,8 +1812,20 @@ func (c *Controller) setWarpTunnelProtocol(ctx context.Context) error {
 		mutationCtx, cancel := context.WithTimeout(ctx, c.mutationTimeout())
 		_, err := setter.SetTunnelProtocol(mutationCtx, proto)
 		cancel()
-		if err != nil {
+		// warp-svc keeps the last written protocol in its state directory, so an
+		// unset value is written too. Only an explicit choice is mandatory.
+		if err != nil && (proto != "" || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil) {
 			return fmt.Errorf("%w %q: %w", errWarpTunnelProtocolFailed, proto, err)
+		}
+		if err != nil && c.config.Logger != nil {
+			logging.Emit(ctx, c.config.Logger, slog.LevelWarn, logging.Record{
+				Component: logging.ComponentWarp,
+				Action:    logging.EventWarpFailed,
+				Outcome:   logging.OutcomeFailure,
+				Message:   "Failed to reset WARP tunnel protocol",
+				Err:       err,
+				ErrorCode: "E_WARP_TUNNEL_PROTOCOL",
+			})
 		}
 	}
 	c.mu.Lock()
@@ -2168,6 +2193,9 @@ func (c *Controller) Recover(ctx context.Context) ([]contracts.Event, error) {
 	if c.transport() != appconfig.TransportWARP {
 		return c.recoverNonWarp(opCtx)
 	}
+	// A route change or network detach can move the default route at any
+	// time. The firewall drops the stray path; this puts the route back.
+	routeErr := c.applyRoutes(opCtx)
 	underlayHealth, wanOutcome, wanTransition, statusState, statusCmd, statusErr, hasStatus := c.observeRecoverWAN(opCtx)
 	wanAvailable := underlayHealth != netpath.PathUnavailable
 	c.mu.Lock()
@@ -2187,6 +2215,7 @@ func (c *Controller) Recover(ctx context.Context) ([]contracts.Event, error) {
 	if err == nil {
 		err = resolveErr
 	}
+	err = errors.Join(routeErr, err)
 	if closeEvent, ok := wanCloseEvent(wanTransition.IncidentResolved, true); ok {
 		events = append(events, closeEvent)
 	}
@@ -2332,8 +2361,19 @@ func (c *Controller) reconnect(ctx context.Context) (bool, error) {
 		c.recordMutationAttempt(c.now())
 		return true, err
 	}
+	// After a long underlay outage warp-svc can stay in "Unable" and ignore
+	// further connects, so a retry disconnects first.
+	c.mu.Lock()
+	retry := len(c.mutationAttempts) > 0
+	c.mu.Unlock()
 	mutationCtx, cancel := context.WithTimeout(ctx, c.mutationTimeout())
-	_, err := c.config.CLI.Connect(mutationCtx)
+	var err error
+	if retry {
+		_, err = c.config.CLI.Disconnect(mutationCtx)
+	}
+	if err == nil {
+		_, err = c.config.CLI.Connect(mutationCtx)
+	}
 	cancel()
 	c.recordMutationAttempt(c.now())
 	if err != nil {
@@ -2403,11 +2443,6 @@ func (c *Controller) recoverWarpTickWithState(
 	c.tickCount++
 	tick := c.tickCount
 	c.mu.Unlock()
-	if c.config.WireGuard != nil {
-		if wgEvents, wgErr := c.reconcileEphemeralWireGuard(opCtx); wgErr != nil {
-			return wgEvents, false, wgErr
-		}
-	}
 	if events, recovered, err := c.recoverWarpDependencies(opCtx, wanAvailable); recovered {
 		kresdEvents, kresdErr := c.reconcileKresd(opCtx, wanAvailable)
 		events = append(events, kresdEvents...)
@@ -2473,159 +2508,14 @@ func (c *Controller) recoverWarpTickWithState(
 		return append(obsEvents, poll), false, err
 	}
 	if action == netpath.WANEscalate {
-		attempted, connectErr := c.reconnect(opCtx)
-		if !attempted {
-			poll.Detail = "escalation-budget-exhausted"
-			return append(obsEvents, poll), false, nil
-		}
-		c.wan.MarkEscalationAttempt()
-		detail := fmt.Sprintf("tick %d", tick)
-		if connectErr != nil {
-			if errors.Is(connectErr, context.Canceled) && (opCtx.Err() != nil || c.isStopped()) {
-				return obsEvents, false, connectErr
-			}
-			return append(obsEvents, contracts.Event{Type: contracts.EventRecoveryEscalated, Action: recovery.ReconnectWarp, Detail: detail, Err: connectErr}), false, connectErr
-		}
-		return append(obsEvents, contracts.Event{Type: contracts.EventRecoveryEscalated, Action: recovery.ReconnectWarp, Detail: detail}), false, nil
+		events, err := c.escalateWarp(opCtx, tick, poll)
+		return append(obsEvents, events...), false, err
 	}
 	return append(obsEvents, poll), false, nil
 }
 
-// reconcileEphemeralWireGuard converges wg0 toward the warp state with no
-// mode flag (proven live, B1/B2): the interface is a bootstrap-DNS crutch,
-// up while warp is down/connecting, retired once warp connects, re-lifted
-// on the next drop. down+connected rests (retired-by-design, no call).
-// Status blindness keeps the bootstrap posture (relift allowed): unknown
-// fails toward connectivity, never toward a leak — without wg0 there is no
-// WAN DNS path at all (fail-closed, B2-A packet proof).
-// wgConfSyncer is the optional narrow contract for conf-swap
-// convergence: bringers that stage from a file (WGIfaceBringer) inspect
-// and converge on schedule; other bringers (test doubles) simply don't
-// implement it, and the loop skips the watch for them.
-type wgConfSyncer interface {
-	SyncConfTo(ctx context.Context, prevHash []byte) (newHash []byte, changed bool, err error)
-}
-
 func (c *Controller) isCanceledShutdown(ctx context.Context, err error) bool {
 	return errors.Is(err, context.Canceled) && (ctx.Err() != nil || c.isStopped())
-}
-
-func (c *Controller) reconcileEphemeralWireGuard(opCtx context.Context) ([]contracts.Event, error) {
-	alive, aliveErr := c.config.WireGuard.Alive(opCtx)
-	connected := c.warpReportsConnected(opCtx)
-	wgDown := aliveErr != nil || !alive
-	if wgDown && !connected {
-		return c.bringUpEphemeralWireGuard(opCtx)
-	}
-	if !wgDown && connected {
-		return c.retireEphemeralWireGuard(opCtx)
-	}
-	// Conf-swap watch (interval-gated): the user may replace wg0.conf at
-	// any moment. Inspect on schedule, converge the sandbox copy plus the
-	// live interface onto the file, and leave exactly one line per
-	// inspection: a swap at INFO (wireguard.conf_updated), the unchanged
-	// heartbeat at DEBUG (watch ticks live by raising the log level).
-	// Bringers without the sync contract are skipped.
-	if syncer, ok := c.config.WireGuard.(wgConfSyncer); ok {
-		if events, err := c.syncWireGuardConf(opCtx, syncer); err != nil {
-			return events, err
-		}
-	}
-	return nil, nil
-}
-
-func (c *Controller) bringUpEphemeralWireGuard(opCtx context.Context) ([]contracts.Event, error) {
-	if bringErr := c.config.WireGuard.BringUp(opCtx); bringErr != nil {
-		if c.isCanceledShutdown(opCtx, bringErr) {
-			return nil, fmt.Errorf("bring up WireGuard: %w", bringErr)
-		}
-		return []contracts.Event{{Type: contracts.EventRecoveryObserved, Detail: "wireguard_down", Err: bringErr}}, fmt.Errorf("bring up WireGuard: %w", bringErr)
-	}
-	c.logWireGuardLifted(opCtx)
-	return c.maybeSyncWireGuardConf(opCtx)
-}
-
-func (c *Controller) retireEphemeralWireGuard(opCtx context.Context) ([]contracts.Event, error) {
-	peerEndpoint, peerAddrs := c.wireguardPeerFields(opCtx)
-	if downErr := c.config.WireGuard.TearDown(opCtx); downErr != nil {
-		if c.isCanceledShutdown(opCtx, downErr) {
-			return nil, fmt.Errorf("retire WireGuard: %w", downErr)
-		}
-		return []contracts.Event{{Type: contracts.EventRecoveryObserved, Detail: "wireguard_retire_failed", Err: downErr}}, fmt.Errorf("retire WireGuard: %w", downErr)
-	}
-	c.logWireGuardRetired(opCtx, peerEndpoint, peerAddrs)
-	return c.maybeSyncWireGuardConf(opCtx)
-}
-
-func (c *Controller) maybeSyncWireGuardConf(opCtx context.Context) ([]contracts.Event, error) {
-	if syncer, ok := c.config.WireGuard.(wgConfSyncer); ok {
-		if events, err := c.syncWireGuardConf(opCtx, syncer); err != nil {
-			return events, err
-		}
-	}
-	return nil, nil
-}
-
-// syncWireGuardConf runs one due interval inspection of the wg0.conf
-// path: converge sandbox+live onto the file, latch the hash, and leave
-// exactly one line (updated at INFO; the unchanged checked-ok heartbeat
-// at DEBUG, so INFO shows swaps and failures only). Not due (or no
-// change ledger yet consumed) returns silent nil. Errors fail the tick
-// loudly with the inspect stage attached.
-func (c *Controller) syncWireGuardConf(opCtx context.Context, syncer wgConfSyncer) ([]contracts.Event, error) {
-	interval := c.config.WGSyncInterval
-	if interval <= 0 {
-		interval = defaultWGSyncInterval
-	}
-	c.mu.Lock()
-	due := c.wgLastSync.IsZero() || c.now().Sub(c.wgLastSync) >= interval
-	prev := c.wgConfHash
-	c.mu.Unlock()
-	if !due {
-		return nil, nil
-	}
-	newHash, changed, syncErr := syncer.SyncConfTo(opCtx, prev)
-	c.mu.Lock()
-	c.wgLastSync = c.now()
-	if syncErr == nil {
-		c.wgConfHash = newHash
-	}
-	c.mu.Unlock()
-	if syncErr != nil {
-		if errors.Is(syncErr, context.Canceled) && (opCtx.Err() != nil || c.isStopped()) {
-			return nil, fmt.Errorf("synchronize WireGuard configuration: %w", syncErr)
-		}
-		return []contracts.Event{{Type: contracts.EventRecoveryObserved, Detail: "wireguard_conf_inspect", Err: syncErr}}, fmt.Errorf("synchronize WireGuard configuration: %w", syncErr)
-	}
-	if changed {
-		logging.Emit(opCtx, c.config.Logger, slog.LevelInfo, logging.Record{
-			Component: logging.ComponentWireGuard,
-			Action:    logging.EventWireGuardConfigUpdated,
-			Outcome:   logging.OutcomeSuccess,
-			Message:   "WireGuard configuration updated",
-			Attrs:     []slog.Attr{slog.Group("interface", slog.String("name", wgInterfaceName))},
-		})
-	} else if c.config.LogSteadyState {
-		logging.Emit(opCtx, c.config.Logger, slog.LevelDebug, logging.Record{
-			Component: logging.ComponentWireGuard,
-			Action:    logging.EventWireGuardConfigUnchanged,
-			Outcome:   logging.OutcomeSuccess,
-			Message:   "WireGuard configuration unchanged",
-			Attrs:     []slog.Attr{slog.Group("interface", slog.String("name", wgInterfaceName))},
-		})
-	}
-	return nil, nil
-}
-
-// warpReportsConnected reads warp status once per recovery tick. A nil CLI
-// or a read error reports not-connected (bootstrap posture): the crutch
-// stays up rather than stranding DNS.
-func (c *Controller) warpReportsConnected(opCtx context.Context) bool {
-	if c.config.CLI == nil {
-		return false
-	}
-	status, _, err := c.config.CLI.ReadStatus(opCtx)
-	return err == nil && status == warp.StatusConnected
 }
 
 // wanCloseEvent emits the VISIBLE close line when an outage ends: the
@@ -2750,6 +2640,30 @@ func (c *Controller) reconcileKresd(ctx context.Context, wanAvailable bool) ([]c
 // data plane from a lost tunnel, so a single failed probe cannot cause a
 // reconnect every tick. The WAN FSM escalates to a reconnect only after its
 // data-plane grace expires.
+// escalateWarp spends one reconnect attempt, or flushes WARP state when the
+// cache flush policy asks for it.
+func (c *Controller) escalateWarp(ctx context.Context, tick uint64, poll contracts.Event) ([]contracts.Event, error) {
+	if c.alwaysFlushDue(ctx) {
+		event, err := c.flushRunningWarp(ctx)
+		return []contracts.Event{event}, err
+	}
+	attempted, connectErr := c.reconnect(ctx)
+	if !attempted {
+		if remaining, _ := c.recoveryBudgetSnapshot(c.now()); remaining == 0 && c.guardedFlushDue(ctx) {
+			event, err := c.flushRunningWarp(ctx)
+			return []contracts.Event{event}, err
+		}
+		poll.Detail = "escalation-budget-exhausted"
+		return []contracts.Event{poll}, nil
+	}
+	c.wan.MarkEscalationAttempt()
+	if connectErr != nil && errors.Is(connectErr, context.Canceled) && (ctx.Err() != nil || c.isStopped()) {
+		return nil, connectErr
+	}
+	escalated := contracts.Event{Type: contracts.EventRecoveryEscalated, Action: recovery.ReconnectWarp, Detail: fmt.Sprintf("tick %d", tick), Err: connectErr}
+	return []contracts.Event{escalated}, connectErr
+}
+
 func (c *Controller) softRecoverDataPlane(opCtx context.Context) ([]contracts.Event, error) {
 	events, err := c.restoreStrictPolicy(opCtx)
 	if err != nil {

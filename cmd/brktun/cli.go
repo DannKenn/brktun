@@ -54,10 +54,11 @@ type effectiveSettings struct {
 	WarpDebugQLog          bool   `json:"warp_debug_qlog"`
 	WarpStatsLogDisable    bool   `json:"warp_stats_log_disable"`
 	WarpL4StatsBlock       bool   `json:"warp_l4_stats_block"`
+	CacheFlush             bool   `json:"cache_flush"`
+	CacheFlushAlways       bool   `json:"cache_flush_always"`
+	CacheFlushAlwaysTime   string `json:"cache_flush_always_time"`
 	WarpIPv6Disable        bool   `json:"warp_ipv6_disable"`
 	WarpIPv4Disable        bool   `json:"warp_ipv4_disable"`
-	WarpWGBootstrapConf    string `json:"warp_wg_bootstrap_conf"`
-	WarpWGSyncInterval     string `json:"warp_wg_sync_interval"`
 
 	// WireGuard transport, inline tunnel (secrets redacted) and recovery.
 	WireguardConfig          string                  `json:"wireguard_config"`
@@ -100,7 +101,9 @@ type effectiveSettings struct {
 	LocalDomains   []string `json:"local_domains"`
 	LocalProbeName string   `json:"local_probe_name"`
 	DefaultGateway string   `json:"default_gateway"`
-	ExtraRoutes    []string `json:"extra_routes"`
+	// UnderlayGateway is omitted when unset.
+	UnderlayGateway string   `json:"warp_underlay_gateway,omitempty"`
+	ExtraRoutes     []string `json:"extra_routes"`
 
 	ResolvDebounce      string   `json:"resolv_debounce"`
 	ResolvMaxWait       string   `json:"resolv_max_wait"`
@@ -181,10 +184,11 @@ func newEffectiveSettings(view config.RedactedConfig) effectiveSettings {
 		WarpDebugQLog:          view.DebugEnableQLog,
 		WarpStatsLogDisable:    view.WarpStatsLogDisable,
 		WarpL4StatsBlock:       view.WarpL4StatsBlock,
+		CacheFlush:             view.CacheFlush,
+		CacheFlushAlways:       view.CacheFlushAlways,
+		CacheFlushAlwaysTime:   view.CacheFlushAlwaysTime,
 		WarpIPv6Disable:        view.WarpIPv6Disable,
 		WarpIPv4Disable:        view.WarpIPv4Disable,
-		WarpWGBootstrapConf:    view.WGBootstrapConf,
-		WarpWGSyncInterval:     durationString(view.WGSyncInterval),
 
 		WireguardConfig:          view.WireguardConfig,
 		WireguardProbeConfigured: view.WireguardProbeConfigured,
@@ -234,7 +238,9 @@ func newEffectiveSettings(view config.RedactedConfig) effectiveSettings {
 		LocalDomains:   view.LocalDomains,
 		LocalProbeName: view.LocalProbeName,
 		DefaultGateway: view.DefaultGateway,
-		ExtraRoutes:    routes,
+
+		UnderlayGateway: view.WarpUnderlayGateway,
+		ExtraRoutes:     routes,
 
 		ResolvDebounce:      durationString(view.ResolvDebounce),
 		ResolvMaxWait:       durationString(view.ResolvMaxWait),

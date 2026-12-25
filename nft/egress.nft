@@ -75,6 +75,9 @@ table inet wdns_egress {
 	}
 	chain output {
 		type filter hook output priority 0; policy accept;
+		# Proxy children (GOST, Hev: setgid wdns-proxy, gid 10800) never reach the
+		# local status listener.
+		meta skgid 10800 oifname "lo" tcp dport 8081 reject with tcp reset
 		# Post-bootstrap ban (TRANSITION): no recursive dependency on
 		# Cloudflare Public DNS. Kresd recurses iteratively to authoritative
 		# servers, which are never these two VIPs (recursive-only anycast);
@@ -107,11 +110,14 @@ table inet wdns_egress {
 		skuid "warp" tcp sport 1081 ct direction reply ct state established accept
 		# Only replies to inbound readiness connections may leave directly.
 		skuid "warp" tcp sport 8081 ct direction reply ct state established accept
-		# NET-03 physical WAN probe exception: TCP/443 only to the three literal
+		# NET-03 physical WAN probe exception: TCP/443 only to the literal
 		# multi-AS WAN probe targets over non-tunnel interfaces (bound via
-		# SO_BINDTODEVICE). Port-53 drops precede this rule; all other
-		# destinations/ports hit the terminal skuid "warp" drop below.
-		skuid "warp" oifname != { "lo", "CloudflareWARP" } ip daddr { 1.1.1.1, 8.8.8.8, 9.9.9.9 } tcp dport 443 accept comment "wdns-wan-probe"
+		# SO_BINDTODEVICE). It is the controller's alone: proxy children run
+		# setgid wdns-proxy (gid 10800) and so never leave off-tunnel. Port-53
+		# drops precede these rules; all other destinations/ports hit the
+		# terminal skuid "warp" drop below.
+		skuid "warp" meta skgid != 10800 oifname != { "lo", "CloudflareWARP" } ip daddr { 1.1.1.1, 8.8.8.8, 9.9.9.9 } tcp dport 443 accept comment "wdns-wan-probe"
+		skuid "warp" meta skgid != 10800 oifname != { "lo", "CloudflareWARP" } ip6 daddr { 2606:4700:4700::1111, 2001:4860:4860::8888, 2620:fe::fe } tcp dport 443 accept comment "wdns-wan-probe"
 		skuid "warp" drop
 	}
 }

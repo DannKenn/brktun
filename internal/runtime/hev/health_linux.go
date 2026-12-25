@@ -23,6 +23,12 @@ const (
 	wireIPv4     = 1
 	wireIPv6     = 4
 	wireUDPInTCP = 5
+	wireNoAuth   = 0
+	wireUserPass = 2
+	// wireAuthVersion is the RFC 1929 subnegotiation version.
+	wireAuthVersion = 1
+	// maxAuthField is the RFC 1929 length limit enforced by configuration.
+	maxAuthField = 0xff
 	probeSend    = 0xa5
 	probeReply   = 0x5a
 )
@@ -32,6 +38,7 @@ var (
 	errNegotiate              = errors.New("negotiate Hev UDP-in-TCP")
 	errExchangeDatagram       = errors.New("exchange UDP-in-TCP datagram")
 	errUnexpectedMethodReply  = errors.New("unexpected SOCKS5 method response")
+	errAuthRejected           = errors.New("SOCKS5 authentication rejected")
 	errUnexpectedCommandReply = errors.New("unexpected Hev command response")
 	errNonUDPAddress          = errors.New("probe socket does not have a UDP address")
 	errUnexpectedUDPDatagram  = errors.New("unexpected UDP probe datagram")
@@ -39,7 +46,9 @@ var (
 )
 
 func (s *Service) monitor(ctx context.Context, cfg config.HevConfig, done <-chan struct{}, logger *slog.Logger) error {
-	return s.monitorWith(ctx, cfg, done, logger, probeRelay)
+	return s.monitorWith(ctx, cfg, done, logger, func(ctx context.Context, address netip.AddrPort) error {
+		return probeRelay(ctx, address, cfg.Auth)
+	})
 }
 
 func (s *Service) monitorWith(ctx context.Context, cfg config.HevConfig, done <-chan struct{}, logger *slog.Logger,
@@ -100,8 +109,8 @@ func probeAddress(listen netip.AddrPort) netip.AddrPort {
 
 // probeRelay exercises the actual Hev command and framing against an ephemeral
 // loopback UDP socket. It deliberately does not claim to prove tunnel egress.
-func probeRelay(parent context.Context, address netip.AddrPort) error {
-	return probeRelayWith(parent, address, new(net.Dialer).DialContext, func() (probeUDPSocket, error) {
+func probeRelay(parent context.Context, address netip.AddrPort, auth config.BasicCredentials) error {
+	return probeRelayWith(parent, address, auth, new(net.Dialer).DialContext, func() (probeUDPSocket, error) {
 		if address.Addr().Is6() {
 			return net.ListenUDP("udp6", &net.UDPAddr{IP: net.IPv6loopback})
 		}
@@ -117,7 +126,7 @@ type probeUDPSocket interface {
 	Close() error
 }
 
-func probeRelayWith(parent context.Context, address netip.AddrPort,
+func probeRelayWith(parent context.Context, address netip.AddrPort, auth config.BasicCredentials,
 	dial func(context.Context, string, string) (net.Conn, error), listenUDP func() (probeUDPSocket, error),
 ) (retErr error) {
 	ctx, cancel := context.WithTimeout(parent, probeTimeout)
@@ -131,7 +140,7 @@ func probeRelayWith(parent context.Context, address netip.AddrPort,
 	if err := tcp.SetDeadline(deadline); err != nil {
 		return fmt.Errorf("set Hev TCP probe deadline: %w", err)
 	}
-	if err := negotiate(tcp); err != nil {
+	if err := negotiate(tcp, auth); err != nil {
 		return fmt.Errorf("%w: %w", errNegotiate, err)
 	}
 	udp, err := listenUDP()
@@ -151,16 +160,25 @@ func probeRelayWith(parent context.Context, address netip.AddrPort,
 	return nil
 }
 
-func negotiate(tcp net.Conn) error {
-	if _, err := tcp.Write([]byte{wireVersion, 1, 0}); err != nil {
+func negotiate(tcp net.Conn, auth config.BasicCredentials) error {
+	method := byte(wireNoAuth)
+	if auth.Enabled() {
+		method = wireUserPass
+	}
+	if _, err := tcp.Write([]byte{wireVersion, 1, method}); err != nil {
 		return fmt.Errorf("write SOCKS5 method request: %w", err)
 	}
 	var reply [10]byte
 	if _, err := io.ReadFull(tcp, reply[:2]); err != nil {
 		return fmt.Errorf("read SOCKS5 method response: %w", err)
 	}
-	if reply[0] != wireVersion || reply[1] != 0 {
+	if reply[0] != wireVersion || reply[1] != method {
 		return fmt.Errorf("%w %x", errUnexpectedMethodReply, reply[:2])
+	}
+	if auth.Enabled() {
+		if err := authenticate(tcp, auth); err != nil {
+			return err
+		}
 	}
 	request := [10]byte{wireVersion, wireUDPInTCP, 0, wireIPv4}
 	if _, err := tcp.Write(request[:]); err != nil {
@@ -171,6 +189,28 @@ func negotiate(tcp net.Conn) error {
 	}
 	if reply[0] != wireVersion || reply[1] != 0 || reply[2] != 0 || reply[3] != wireIPv4 {
 		return fmt.Errorf("%w %x", errUnexpectedCommandReply, reply[:4])
+	}
+	return nil
+}
+
+// authenticate runs the RFC 1929 username/password subnegotiation.
+func authenticate(tcp net.Conn, auth config.BasicCredentials) error {
+	password := auth.Password.Reveal()
+	// 513 is the largest request: version, two lengths and two 255-byte fields.
+	request := make([]byte, 0, 513)
+	request = append(request, wireAuthVersion, byte(len(auth.Username)&maxAuthField))
+	request = append(request, auth.Username...)
+	request = append(request, byte(len(password)&maxAuthField))
+	request = append(request, password...)
+	if _, err := tcp.Write(request); err != nil {
+		return fmt.Errorf("write SOCKS5 authentication request: %w", err)
+	}
+	var reply [2]byte
+	if _, err := io.ReadFull(tcp, reply[:]); err != nil {
+		return fmt.Errorf("read SOCKS5 authentication response: %w", err)
+	}
+	if reply[0] != wireAuthVersion || reply[1] != 0 {
+		return fmt.Errorf("%w %x", errAuthRejected, reply[:])
 	}
 	return nil
 }

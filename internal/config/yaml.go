@@ -5,8 +5,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
+
+	"github.com/dannkenn/brktun/internal/logging"
 )
 
 const (
@@ -28,6 +31,9 @@ const (
 	yamlBoolTrue   = "true"
 	yamlBoolFalse  = "false"
 	yamlKeyEnabled = "enabled"
+
+	hfpzUsernameEnv = "HFPZ_USERNAME"
+	hfpzPasswordEnv = "HFPZ_PASSWORD"
 )
 
 type yamlFieldKind uint8
@@ -58,7 +64,9 @@ var yamlSchema = map[string]map[string]yamlFieldSpec{
 		"state_changes_only": {envKey: "LOG_STATE_CHANGES_ONLY", kind: yamlKindBool},
 	},
 	"readiness": {
-		yamlKeyEnabled: {envKey: "READINESS_ENABLED", kind: yamlKindBool},
+		yamlKeyEnabled:  {envKey: "READINESS_ENABLED", kind: yamlKindBool},
+		"hfpz_username": {envKey: hfpzUsernameEnv, kind: yamlKindScalar},
+		"hfpz_password": {envKey: hfpzPasswordEnv, kind: yamlKindScalar},
 	},
 	"failover": {
 		yamlKeyEnabled:            {envKey: "FAILOVER_ENABLED", kind: yamlKindBool},
@@ -98,11 +106,13 @@ var yamlSchema = map[string]map[string]yamlFieldSpec{
 		"aggressive_recovery":      {envKey: "WARP_AGGRESSIVE_RECOVERY", kind: yamlKindBool},
 		"debug_qlog":               {envKey: "DEBUG_ENABLE_QLOG", kind: yamlKindBoolFlag},
 		"stats_log_disable":        {envKey: "WARP_STATS_LOG_DISABLE", kind: yamlKindBoolFlag},
+		"cache_flush":              {envKey: "CACHE_FLUSH", kind: yamlKindBoolFlag},
+		"cache_flush_always":       {envKey: "CACHE_FLUSH_ALWAYS", kind: yamlKindBoolFlag},
+		"cache_flush_always_time":  {envKey: "CACHE_FLUSH_ALWAYS_TIME", kind: yamlKindScalar},
 		"l4_stats_block":           {envKey: "WARP_L4_STATS_BLOCK", kind: yamlKindBoolFlag},
 		"ipv6_disable":             {envKey: "WARP_IPV6_DISABLE", kind: yamlKindBoolFlag},
 		"ipv4_disable":             {envKey: "WARP_IPV4_DISABLE", kind: yamlKindBoolFlag},
-		"wg_bootstrap_conf":        {envKey: "WG_BOOTSTRAP_CONF", kind: yamlKindScalar},
-		"wg_sync_interval":         {envKey: "WG_SYNC_INTERVAL", kind: yamlKindScalar},
+		"underlay_gateway":         {envKey: "WARP_UNDERLAY_GATEWAY", kind: yamlKindScalar},
 	},
 	"wireguard": {
 		yamlKeyEnabled:            {envKey: "WIREGUARD_ENABLED", kind: yamlKindBool},
@@ -155,6 +165,8 @@ var yamlSchema = map[string]map[string]yamlFieldSpec{
 		yamlKeyEnabled:           {envKey: hevEnabledEnv, kind: yamlKindBool},
 		"binary":                 {envKey: hevBinaryEnv, kind: yamlKindScalar},
 		"listen_address":         {envKey: hevListenAddressEnv, kind: yamlKindScalar},
+		"username":               {envKey: hevUsernameEnv, kind: yamlKindScalar},
+		"password":               {envKey: hevPasswordEnv, kind: yamlKindScalar},
 		"workers":                {envKey: "HEV_WORKERS", kind: yamlKindScalar},
 		"port":                   {envKey: "HEV_PORT", kind: yamlKindScalar},
 		"listen_ipv6_only":       {envKey: "HEV_LISTEN_IPV6_ONLY", kind: yamlKindBool},
@@ -247,7 +259,8 @@ func parseSections(data []byte) (map[string]map[string]yamlValue, error) {
 		sections:      make(map[string]map[string]yamlValue),
 		sectionIndent: -1,
 	}
-	lines := strings.Split(strings.ReplaceAll(string(data), "\r\n", "\n"), "\n")
+	// Editors on Windows prefix a byte order mark.
+	lines := strings.Split(strings.ReplaceAll(strings.TrimPrefix(string(data), "\ufeff"), "\r\n", "\n"), "\n")
 	for idx, rawLine := range lines {
 		if err := p.processLine(idx+1, rawLine); err != nil {
 			return nil, err
@@ -467,7 +480,7 @@ func (p *yamlParser) parseComponentLine(lineNo, indent int, content string) erro
 		return &yamlParseError{line: lineNo, field: "logging.components", err: errYAMLExpectedKeyValue}
 	}
 	name := strings.ToLower(strings.TrimSpace(key))
-	if name == "" || strings.ContainsAny(name, " _.-") {
+	if !logging.ValidComponent(logging.Component(name)) {
 		return &yamlParseError{line: lineNo, field: "logging.components", err: fmt.Errorf("%w %q", errYAMLUnknownKey, key)}
 	}
 	envKey := "LOG_COMPONENT_" + strings.ToUpper(name)
@@ -826,7 +839,9 @@ func LoadWithDefaults(env, defaults map[string]string) (Config, map[string]strin
 	}
 	merged := make(map[string]string, len(env)+len(sections))
 	for key, value := range env {
-		merged[key] = value
+		if !unsetEnv(key, value) {
+			merged[key] = value
+		}
 	}
 	if defaults != nil {
 		if err := applyProfile(sections, merged, defaults); err != nil {
@@ -855,6 +870,13 @@ func LoadWithDefaults(env, defaults map[string]string) (Config, map[string]strin
 		return Config{}, nil, err
 	}
 	return cfg, yamlEnv, nil
+}
+
+// unsetEnv reports whether an environment entry counts as unset, so that
+// config.yaml and profile defaults apply. The WARP address-family flags are the
+// exception: set but empty overrides config.yaml and restores dual-stack.
+func unsetEnv(key, value string) bool {
+	return strings.TrimSpace(value) == "" && key != "WARP_IPV4_DISABLE" && key != "WARP_IPV6_DISABLE"
 }
 
 var serviceSections = [...]string{string(TransportWARP), string(TransportWireGuard), "gost", "hev", "kresd", "dnsproxy"}
@@ -903,7 +925,8 @@ func applyProfile(sections map[string]map[string]yamlValue, env, defaults map[st
 }
 
 // MergeEnvSlice returns a copy of base augmented with non-secret keys from
-// yamlEnv that are not already present in base. Secret keys (WARP_LICENSE_KEY)
+// yamlEnv that base leaves unset (absent or blank; a blank entry is replaced).
+// Secret keys (WARP_LICENSE_KEY, WireGuard keys, HEV_PASSWORD, HFPZ_PASSWORD)
 // are never injected into child process environments.
 func MergeEnvSlice(base []string, yamlEnv map[string]string) []string {
 	if len(yamlEnv) == 0 {
@@ -911,13 +934,13 @@ func MergeEnvSlice(base []string, yamlEnv map[string]string) []string {
 	}
 	present := make(map[string]struct{}, len(base))
 	for _, entry := range base {
-		if key, _, ok := strings.Cut(entry, "="); ok {
+		if key, value, ok := strings.Cut(entry, "="); ok && !unsetEnv(key, value) {
 			present[key] = struct{}{}
 		}
 	}
 	keys := make([]string, 0, len(yamlEnv))
 	for k := range yamlEnv {
-		if k == "WARP_LICENSE_KEY" || k == envWGPrivateKey || k == envWGPresharedKey {
+		if k == "WARP_LICENSE_KEY" || k == envWGPrivateKey || k == envWGPresharedKey || k == hevPasswordEnv || k == hfpzPasswordEnv {
 			continue
 		}
 		if _, exists := present[k]; exists {
@@ -927,7 +950,12 @@ func MergeEnvSlice(base []string, yamlEnv map[string]string) []string {
 	}
 	sort.Strings(keys)
 	out := make([]string, 0, len(base)+len(keys))
-	out = append(out, base...)
+	for _, entry := range base {
+		key, _, _ := strings.Cut(entry, "=")
+		if _, replaced := slices.BinarySearch(keys, key); !replaced {
+			out = append(out, entry)
+		}
+	}
 	for _, k := range keys {
 		out = append(out, k+"="+yamlEnv[k])
 	}

@@ -39,3 +39,9 @@ failover:
   #   failure_threshold: 3
   #   success_threshold: 4
   #   targets: [https://probe-a.example.net/health, https://probe-b.example.org/health]
+
+# Uncomment when the backends protect /hfpz with HTTP Basic (same pair on both;
+# env HFPZ_USERNAME / HFPZ_PASSWORD also works).
+# readiness:
+#   hfpz_username: ''
+#   hfpz_password: '' # SECRET: never commit.

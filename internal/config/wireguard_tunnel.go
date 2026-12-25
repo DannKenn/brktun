@@ -262,13 +262,13 @@ func parseWireguardTunnelFields(env map[string]string) (WireguardTunnelConfig, e
 func validateRequiredInlineWGTunnel(tunnel WireguardTunnelConfig) error {
 	switch {
 	case tunnel.PrivateKey.Empty():
-		return &envConfigError{key: envWGPrivateKey, err: fmt.Errorf("%w: private_key", errWGTunnelMissingRequired)}
+		return invalidSetting(envWGPrivateKey, errWGTunnelMissingRequired.Error(), fmt.Errorf("%w: private_key", errWGTunnelMissingRequired))
 	case len(tunnel.Address) == 0:
-		return &envConfigError{key: envWGAddress, err: fmt.Errorf("%w: address", errWGTunnelMissingRequired)}
+		return invalidSetting(envWGAddress, errWGTunnelMissingRequired.Error(), fmt.Errorf("%w: address", errWGTunnelMissingRequired))
 	case tunnel.PublicKey == "":
-		return &envConfigError{key: envWGPublicKey, err: fmt.Errorf("%w: public_key", errWGTunnelMissingRequired)}
+		return invalidSetting(envWGPublicKey, errWGTunnelMissingRequired.Error(), fmt.Errorf("%w: public_key", errWGTunnelMissingRequired))
 	case tunnel.Endpoint == "":
-		return &envConfigError{key: envWGEndpoint, err: fmt.Errorf("%w: endpoint", errWGTunnelMissingRequired)}
+		return invalidSetting(envWGEndpoint, errWGTunnelMissingRequired.Error(), fmt.Errorf("%w: endpoint", errWGTunnelMissingRequired))
 	default:
 		return nil
 	}
@@ -281,7 +281,7 @@ func parseOptionalWGKey(raw, envKey string) (string, error) {
 	}
 	decoded, err := base64.StdEncoding.DecodeString(trimmed)
 	if err != nil || len(decoded) != 32 {
-		return "", &envConfigError{key: envKey, err: errInvalidWGTunnelKey}
+		return "", invalidSetting(envKey, errInvalidWGTunnelKey.Error(), errInvalidWGTunnelKey)
 	}
 	return trimmed, nil
 }
@@ -294,18 +294,18 @@ func parseWGPrefixList(raw, envKey string, masked bool, baseErr error) ([]string
 			continue
 		}
 		if strings.Contains(item, "%") {
-			return nil, &envConfigError{key: envKey, err: fmt.Errorf("%w: %q", baseErr, item)}
+			return nil, invalidSetting(envKey, baseErr.Error(), fmt.Errorf("%w: %q", baseErr, item))
 		}
 		prefix, err := netip.ParsePrefix(item)
 		if err != nil {
 			addr, addrErr := netip.ParseAddr(item)
 			if addrErr != nil {
-				return nil, &envConfigError{key: envKey, err: fmt.Errorf("%w: %q", baseErr, item)}
+				return nil, invalidSetting(envKey, baseErr.Error(), fmt.Errorf("%w: %q", baseErr, item))
 			}
 			prefix = netip.PrefixFrom(addr, addr.BitLen())
 		}
 		if prefix.Addr().Is4In6() {
-			return nil, &envConfigError{key: envKey, err: fmt.Errorf("%w: %q", baseErr, item)}
+			return nil, invalidSetting(envKey, baseErr.Error(), fmt.Errorf("%w: %q", baseErr, item))
 		}
 		if masked {
 			prefix = prefix.Masked()
@@ -324,7 +324,7 @@ func parseWGDNSList(raw string) ([]string, error) {
 		}
 		addr, err := netip.ParseAddr(item)
 		if err != nil || addr.Zone() != "" || addr.Is4In6() {
-			return nil, &envConfigError{key: envWGDNS, err: fmt.Errorf("%w: %q", errInvalidWGTunnelDNS, item)}
+			return nil, invalidSetting(envWGDNS, errInvalidWGTunnelDNS.Error(), fmt.Errorf("%w: %q", errInvalidWGTunnelDNS, item))
 		}
 		out = append(out, addr.String())
 	}
@@ -338,7 +338,7 @@ func parseOptionalWGRangedInt(raw string, lo, hi int, envKey string, baseErr err
 	}
 	n, err := strconv.Atoi(trimmed)
 	if err != nil || n < lo || n > hi || strconv.Itoa(n) != trimmed {
-		return 0, &envConfigError{key: envKey, err: baseErr}
+		return 0, invalidSetting(envKey, baseErr.Error(), baseErr)
 	}
 	return n, nil
 }
@@ -372,7 +372,7 @@ func parseOptionalWGEndpoint(raw string) (string, error) {
 		return "", nil
 	}
 	invalid := func() (string, error) {
-		return "", &envConfigError{key: envWGEndpoint, err: fmt.Errorf("%w: %q", errInvalidWGTunnelEndpoint, trimmed)}
+		return "", invalidSetting(envWGEndpoint, errInvalidWGTunnelEndpoint.Error(), fmt.Errorf("%w: %q", errInvalidWGTunnelEndpoint, trimmed))
 	}
 	if strings.HasPrefix(trimmed, "[") {
 		ap, err := netip.ParseAddrPort(trimmed)

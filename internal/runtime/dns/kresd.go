@@ -919,7 +919,10 @@ func reapStaleDNSProcess(pid int, name string, wait4 func(int, *syscall.WaitStat
 
 func isStaleKresdCommand(cmdline []byte) bool {
 	cmd := string(bytes.ReplaceAll(cmdline, []byte{0}, []byte{' '}))
+	// The manager outlives a killed supervisord. Left running, its watchdog
+	// reaches the next tree over the shared RPC socket and shuts it down.
 	return strings.Contains(cmd, "/usr/bin/knot-resolver") ||
+		strings.Contains(cmd, "-m knot_resolver.manager ") ||
 		strings.Contains(cmd, "/usr/sbin/kresd") ||
 		strings.Contains(cmd, "/usr/sbin/kres-cache-gc") ||
 		isStaleKresdSupervisor(cmdline)

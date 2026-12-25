@@ -16,6 +16,7 @@ import (
 	"time"
 	_ "time/tzdata"
 
+	"github.com/dannkenn/brktun/internal/config"
 	"github.com/dannkenn/brktun/internal/standby/hfp"
 	"github.com/dannkenn/brktun/internal/standby/probe"
 	"github.com/dannkenn/brktun/internal/standby/report"
@@ -83,6 +84,8 @@ type Config struct {
 	EventDir                 string
 	HFPPrimaryURL            string
 	HFPStandbyURL            string
+	// HFPAuth is sent as HTTP Basic when polling the HFP URLs.
+	HFPAuth config.BasicCredentials
 	// PrimaryEndpoint and StandbyEndpoint preserve configured host:port values
 	// for periodic hostname re-resolution.
 	PrimaryEndpoint string

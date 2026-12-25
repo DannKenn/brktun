@@ -145,6 +145,21 @@ func (c *WarpCLI) ApplyLicense(ctx context.Context, license string) (supervisor.
 	return c.command(ctx, "registration", "license", license)
 }
 
+// RegisteredLicense reports the license key attached to the current
+// registration, or "" when the daemon shows none.
+func (c *WarpCLI) RegisteredLicense(ctx context.Context) (string, error) {
+	result, err := c.command(ctx, "registration", "show")
+	if err != nil {
+		return "", err
+	}
+	for line := range strings.Lines(result.Exit.Stdout) {
+		if value, ok := strings.CutPrefix(strings.TrimSpace(line), "License:"); ok {
+			return strings.TrimSpace(value), nil
+		}
+	}
+	return "", nil
+}
+
 func (c *WarpCLI) Connect(ctx context.Context) (supervisor.CommandResult, error) {
 	return c.command(ctx, "connect")
 }
@@ -180,7 +195,12 @@ func (c *WarpCLI) SetMode(ctx context.Context, mode string) (supervisor.CommandR
 	return c.command(ctx, "mode", mode)
 }
 
+// SetTunnelProtocol selects the tunnel protocol; "" returns to the daemon
+// default, dropping an override persisted by an earlier run.
 func (c *WarpCLI) SetTunnelProtocol(ctx context.Context, protocol string) (supervisor.CommandResult, error) {
+	if protocol == "" {
+		return c.command(ctx, "tunnel", "protocol", "reset")
+	}
 	if protocol != "MASQUE" && protocol != "WireGuard" {
 		return supervisor.CommandResult{}, fmt.Errorf("unsupported WARP tunnel protocol %q", protocol)
 	}

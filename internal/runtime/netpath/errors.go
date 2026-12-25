@@ -57,6 +57,7 @@ var (
 	errWGOutputNoTerminalDrop   = errors.New("output chain has no terminal drop")
 	errWGOutputUnexpectedRule   = errors.New("output chain has an unexpected rule")
 	errWGOutputNoLoopback       = errors.New("output chain lacks the loopback accept")
+	errWGOutputNoStatusReject   = errors.New("output chain lets proxy children reach the local status listener")
 	errWGOutputNoWG0            = errors.New("output chain lacks the wg0 accept")
 	errWGOutputNoReply          = errors.New("output chain lacks the inbound-reply accept")
 	errWGOutputNoV6Drop         = errors.New("output chain lacks the explicit IPv6 drop")

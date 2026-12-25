@@ -39,6 +39,10 @@ fi
 
 case "${transport}" in
 warp)
+	# A pinned underlay gateway is checked first: it names the cause.
+	if [ -n "${WARP_UNDERLAY_GATEWAY:-}" ]; then
+		sh "${DIR}/underlay-gateway.sh"
+	fi
 	# Always verify the direct WARP data plane; verify GOST when enabled.
 	sh "${DIR}/connected-to-warp.sh"
 	if [ "${gost_enabled}" = true ]; then

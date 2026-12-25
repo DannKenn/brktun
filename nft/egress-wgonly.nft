@@ -93,6 +93,9 @@ table inet wdns_egress {
 	}
 	chain output {
 		type filter hook output priority 0; policy drop;
+		# Proxy children (GOST, Hev: setgid wdns-proxy, gid 10800) never reach the
+		# local status listener.
+		meta skgid 10800 oifname "lo" tcp dport 8081 reject with tcp reset
 		oifname "lo" accept
 		oifname "wg0" accept
 		include "/run/wg/wg-transport-peer.nft"

@@ -5,6 +5,8 @@ package main
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -177,12 +179,14 @@ type readinessServer struct {
 	// enforce opt-in; nil (default) never gates readiness.
 	canaryGate         func() bool
 	hevReady           func() bool
+	hfpRequiresHev     bool
 	probeMu            sync.Mutex
 	logger             *slog.Logger
 	now                func() time.Time
 	hfpMu              sync.RWMutex
 	hfpOnly            bool
 	hfpSpec            hfpMonitorSpec
+	hfpAuth            config.BasicCredentials
 	hfpObs             hfp.Observation
 	hasHFP             bool
 	hfpReported        bool
@@ -243,6 +247,22 @@ func (r *readinessServer) setHFPConfig(spec hfpMonitorSpec, hfpOnly bool) {
 	r.hfpMu.Unlock()
 }
 
+func (r *readinessServer) setHFPAuth(auth config.BasicCredentials) {
+	r.hfpMu.Lock()
+	r.hfpAuth = auth
+	r.hfpMu.Unlock()
+}
+
+// authorized compares digests so that neither content nor length of the
+// configured pair is observable through timing.
+func authorized(req *http.Request, auth config.BasicCredentials) bool {
+	user, password, ok := req.BasicAuth()
+	gotUser, wantUser := sha256.Sum256([]byte(user)), sha256.Sum256([]byte(auth.Username))
+	gotPassword, wantPassword := sha256.Sum256([]byte(password)), sha256.Sum256([]byte(auth.Password.Reveal()))
+	match := subtle.ConstantTimeCompare(gotUser[:], wantUser[:]) & subtle.ConstantTimeCompare(gotPassword[:], wantPassword[:])
+	return ok && match == 1
+}
+
 func (r *readinessServer) isHFPOnly() bool {
 	r.hfpMu.RLock()
 	only := r.hfpOnly
@@ -251,6 +271,14 @@ func (r *readinessServer) isHFPOnly() bool {
 }
 
 func (r *readinessServer) serveHFP(w http.ResponseWriter, req *http.Request) {
+	r.hfpMu.RLock()
+	auth := r.hfpAuth
+	r.hfpMu.RUnlock()
+	if auth.Enabled() && !authorized(req, auth) {
+		w.Header().Set("WWW-Authenticate", `Basic realm="hfpz"`)
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
 	r.mu.RLock()
 	closed := r.closed
 	r.mu.RUnlock()
@@ -301,6 +329,8 @@ func (r *readinessServer) logHFPResponseError(ctx context.Context, path, message
 	})
 }
 
+var errHFPHevNotReady = errors.New("hev, the only enabled proxy, is not ready")
+
 func (r *readinessServer) observeHFPStep(
 	ctx context.Context,
 	spec hfpMonitorSpec,
@@ -310,6 +340,12 @@ func (r *readinessServer) observeHFPStep(
 	ok, probeErr := probeFn(ctx, spec.Probe)
 	if ctx.Err() != nil {
 		return
+	}
+	r.mu.RLock()
+	requiresHev, hevReady := r.hfpRequiresHev, r.hevReady
+	r.mu.RUnlock()
+	if ok && requiresHev && !hevReady() {
+		ok, probeErr = false, errHFPHevNotReady
 	}
 	if ok {
 		if *successes < math.MaxUint32 {

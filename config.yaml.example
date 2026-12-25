@@ -30,6 +30,11 @@ readiness:
   # Internal HTTP readiness server on :8081 (/livez, /readyz, /deepz).
   # Not published to the host; consumed by Docker healthcheck.
   enabled: true
+  # Optional HTTP Basic for /hfpz (env HFPZ_USERNAME / HFPZ_PASSWORD); set
+  # both or neither. brktun-hfp sends the same keys when polling HFP URLs.
+  # /healthz and /readyz stay open.
+  # hfpz_username: ''
+  # hfpz_password: '' # SECRET: never commit.
 
 failover:
   # Separate opt-in brktun-hfp SOCKS failover frontend; default is off.
@@ -83,6 +88,7 @@ warp:
   # rejected when WARP is not the active transport.
   # mode: tunnel_only
   # Preferred WARP tunnel protocol (Consumer only): MASQUE (daemon default) or WireGuard.
+  # Unset or empty resets the protocol warp-svc persisted from an earlier run.
   # tunnel_protocol: ""
   # WARP license key (Teams/Zero Trust). Empty = consumer mode. SECRET: never commit.
   license_key: ""
@@ -100,16 +106,27 @@ warp:
   # Block warp-svc L4 stats upload endpoint (https://cloudflare-quic.com/cdn-cgi/l4-stats)
   # via local DNS sinkhole (NXDOMAIN in stub and kresd, default: false).
   l4_stats_block: false
+  # Flush WARP state (logs, caches, database) but keep the registration and its
+  # settings when the tunnel stays unhealthy. Ignored while license_key is set.
+  # cache_flush: once the reconnect budget is spent or startup fails, at most
+  # once per hour.
+  # cache_flush_always: on the first reconnect escalation without waiting for
+  # the budget, then at most once per cache_flush_always_time (default 1h,
+  # 1m to 720h).
+  cache_flush: false
+  cache_flush_always: false
+  cache_flush_always_time: 1h
   # Force IPv4 for WAN/data-plane probes and GOST listener (default: false).
   ipv6_disable: false
   # Force IPv6 for WAN/data-plane probes and GOST listener (default: false).
   # Cannot be combined with ipv6_disable.
   ipv4_disable: false
-  # WireGuard bootstrap mode (WARP transport only): "", "ON", or "/run/wg/wg0.conf".
-  # Mount ./wg0.conf:/run/wg/wg0.conf:ro in docker-compose.yml when enabled.
-  wg_bootstrap_conf: ""
-  # How often to inspect wg0.conf for user swaps (default: 10m, allowed: 1m..7d).
-  wg_sync_interval: 10m
+  # Pin the WARP underlay to one IPv4 next hop (e.g. a VPN gateway). warp-svc
+  # traffic leaving outside the tunnel through any other next hop (IPv6 included)
+  # is dropped, and the healthcheck fails while the default route differs. Lives
+  # under warp so that removing routing.default_gateway cannot silently send
+  # WARP out directly. Empty = not pinned. Env: WARP_UNDERLAY_GATEWAY.
+  # underlay_gateway: ""
 
 wireguard:
   # WireGuard-only transport (mutually exclusive with warp.enabled).
@@ -222,7 +239,8 @@ hev:
   # workers: 1
   # port: 1081 # Reserved by transport policies; 1080 stays with GOST.
   # listen_ipv6_only: false # Defaults to true for IPv6 literals; false enables dual-stack with '::'.
-  # udp_port: 0 # 0, a port, or 'a-b'; does not open standalone UDP ingress.
+  # udp_port: 0 # 0, a port, or 'a-b'; a fixed value is admitted by the WARP firewall (publish it too).
+  # A wildcard udp_listen_address requires udp_public_address_v4 (for 0.0.0.0) or _v6 (for ::).
   # udp_listen_address: '::1'
   # udp_public_address_v4: ''
   # udp_public_address_v6: ''
@@ -243,7 +261,12 @@ hev:
   # limit_nofile: 65535
   # log_file: stderr # stderr, stdout, or null; child logs stay under the gateway.
   # log_level: warn
-  # Native auth and pid-file are not supported in supervised mode.
+  # Optional native SOCKS5 username/password (env HEV_USERNAME / HEV_PASSWORD);
+  # set both or neither: printable ASCII, 1-255 characters, no ':' in username.
+  # brktun-hfp cannot authenticate to backends, so leave unset behind it.
+  # username: ''
+  # password: '' # SECRET: never commit.
+  # Native pid-file is not supported in supervised mode.
 
 local_network:
   # Optional local network & DNS bypass (RFC1918, 100.64.0.0/10, fc00::/7 only).
@@ -255,6 +278,9 @@ local_network:
   probe_url: ""
 
 routing:
+  # Routes are restored on every recovery round. In WARP mode the firewall also
+  # drops off-tunnel egress that does not use the configured next hop; a default
+  # gateway in only one address family blocks public off-tunnel egress in the other.
   # Optional upstream default gateway IP literal.
   default_gateway: ""
   # Optional extra static routes ("<CIDR> via <gateway>").

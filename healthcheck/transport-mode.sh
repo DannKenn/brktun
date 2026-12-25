@@ -44,16 +44,6 @@ if [ "${warp}" = true ]; then
 	exit 0
 fi
 
-# Legacy WARP-bootstrap WireGuard is valid only while WARP is the transport.
-case "${WG_BOOTSTRAP_CONF-}" in
-*[![:space:]]*)
-	fail 'WG_BOOTSTRAP_CONF applies only when WARP is the transport'
-	;;
-*)
-	: # Empty and whitespace-only values are allowed.
-	;;
-esac
-
 if [ "${wireguard}" = true ]; then
 	# Only the exact cleaned default path is accepted (it is pinned in sudoers).
 	conf=$(printf '%s' "${WIREGUARD_CONFIG:-/etc/wireguard/wg0.conf}" | sed 's#/\{2,\}#/#g; s#/\./#/#g; s#/\.$##; s#\(.\)/$#\1#')

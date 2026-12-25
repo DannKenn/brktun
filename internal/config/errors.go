@@ -21,7 +21,6 @@ var (
 	errUnsupportedV1Config          = errors.New("unsupported V1 configuration")
 	errInvalidTransportConfig       = errors.New("invalid transport configuration")
 	errBothTransportsEnabled        = fmt.Errorf("%w: WARP_ENABLED and WIREGUARD_ENABLED cannot both be true (dual-tunnel and automatic fallback are not supported); set exactly one", errInvalidTransportConfig)
-	errBootstrapRequiresWARP        = fmt.Errorf("%w: WG_BOOTSTRAP_CONF applies only when WARP is the transport (WARP_ENABLED=true, WIREGUARD_ENABLED=false)", errInvalidTransportConfig)
 	errWARPModeRequiresWARP         = errors.New("WARP_MODE applies only when WARP is the transport")
 	errWarpIPFamilyConflict         = errors.New("WARP_IPV4_DISABLE and WARP_IPV6_DISABLE cannot both be enabled")
 	errInvalidWARPMode              = errors.New("invalid WARP_MODE")
@@ -39,8 +38,6 @@ var (
 	errInvalidWANProbeQuorum        = errors.New("WAN_PROBE_QUORUM exceeds target count")
 	errInvalidWANProbeRoundTimeout  = errors.New("WAN_PROBE_ROUND_TIMEOUT must be >= WAN_PROBE_TIMEOUT")
 	errInvalidGostAccessLogLevel    = errors.New("invalid GOST_ACCESS_LOG_LEVEL")
-	errWGSyncIntervalFormat         = errors.New("use <number><m|h|d> like 10m, 60m, 1d")
-	errWGSyncIntervalRange          = errors.New("WG_SYNC_INTERVAL out of range")
 	errWARPSleepFinite              = errors.New("WARP_SLEEP must be a finite duration")
 	errWARPSleepRange               = errors.New("WARP_SLEEP out of range")
 	errInvalidWGTunnelKey           = errors.New("invalid WireGuard key (expected 32-byte base64)")
@@ -65,7 +62,7 @@ var (
 	errYAMLUnexpectedListItem      = errors.New("unexpected list item outside a list field")
 	errYAMLInconsistentIndent      = errors.New("inconsistent indentation")
 	errYAMLExpectedKeyValue        = errors.New(`expected "key: value"`)
-	errYAMLUnknownKey              = errors.New("unknown key")
+	errYAMLUnknownKey              = errors.New("unrecognized key")
 	errYAMLDuplicateKey            = errors.New("duplicate key")
 	errYAMLMustBeScalar            = errors.New("must be a scalar, not a list")
 	errYAMLMustBeBoolean           = errors.New("must be a boolean, not a list")
@@ -83,8 +80,15 @@ var (
 )
 
 type envConfigError struct {
-	key string
-	err error
+	key    string
+	reason string
+	err    error
+}
+
+// invalidSetting rejects the value of key. SafeError prints reason, so it must
+// never contain operator input; err, the full diagnostic, may.
+func invalidSetting(key, reason string, err error) error {
+	return &envConfigError{key: key, reason: reason, err: err}
 }
 
 func (e *envConfigError) Error() string {
@@ -109,6 +113,30 @@ func (e *yamlParseError) Unwrap() error {
 	return e.err
 }
 
+// yamlReasons are the parser diagnostics with value-free text.
+var yamlReasons = [...]error{
+	errYAMLExpectedTopLevelSection, errYAMLUnknownSection, errYAMLDuplicateSection,
+	errYAMLSectionMustBeMapping, errYAMLIndentedOutsideSection, errYAMLUnexpectedListItem,
+	errYAMLInconsistentIndent, errYAMLExpectedKeyValue, errYAMLUnknownKey, errYAMLDuplicateKey,
+	errYAMLMustBeScalar, errYAMLMustBeBoolean, errYAMLMustBeList, errYAMLInvalidBoolean,
+	errYAMLTabIndentation, errYAMLUnterminatedDoubleQuote, errYAMLUnterminatedSingleQuote,
+	errYAMLUnterminatedListQuote, errYAMLTrailingEscape, errYAMLUnsupportedEscape,
+	errYAMLUnescapedSingleQuote, errYAMLMalformedInlineList,
+}
+
+func safeYAMLError(e *yamlParseError) string {
+	message := fmt.Sprintf("E_CONFIG_INVALID: config.yaml line %d", e.line)
+	if isKnownYAMLField(e.field) {
+		message += " (" + e.field + ")"
+	}
+	for _, reason := range yamlReasons {
+		if errors.Is(e.err, reason) {
+			return message + ": " + reason.Error()
+		}
+	}
+	return message
+}
+
 // SafeError returns a concise configuration diagnostic without exposing values
 // supplied by the operator. It is suitable for startup output and CLI errors.
 func SafeError(err error) string {
@@ -126,17 +154,17 @@ func SafeError(err error) string {
 	}
 	var yamlErr *yamlParseError
 	if errors.As(err, &yamlErr) {
-		if yamlErr.field == "" {
-			return fmt.Sprintf("E_CONFIG_INVALID: config.yaml line %d", yamlErr.line)
-		}
-		if isKnownYAMLField(yamlErr.field) {
-			return fmt.Sprintf("E_CONFIG_INVALID: config.yaml line %d (%s)", yamlErr.line, yamlErr.field)
-		}
-		return fmt.Sprintf("E_CONFIG_INVALID: config.yaml line %d", yamlErr.line)
+		return safeYAMLError(yamlErr)
 	}
 	var envErr *envConfigError
 	if errors.As(err, &envErr) && isKnownEnvKey(envErr.key) {
-		return "E_CONFIG_INVALID: " + envErr.key
+		switch {
+		case envErr.reason == "":
+			return "E_CONFIG_INVALID: " + envErr.key
+		case strings.HasPrefix(envErr.reason, envErr.key+" "):
+			return "E_CONFIG_INVALID: " + envErr.reason
+		}
+		return "E_CONFIG_INVALID: " + envErr.key + ": " + envErr.reason
 	}
 	return "E_CONFIG_INVALID"
 }
@@ -170,6 +198,9 @@ func isKnownEnvKey(key string) bool {
 				return false
 			}
 		}
+		return true
+	}
+	if key == "WARP_ENABLE_NAT" || key == "BETA_FIX_HOST_CONNECTIVITY" {
 		return true
 	}
 	for _, section := range yamlSchema {

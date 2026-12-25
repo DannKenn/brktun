@@ -26,7 +26,9 @@ const (
 	underlayResolveRetryGap = 200 * time.Millisecond
 )
 
-// RouteApplier installs configured default and extra routes at startup.
+// RouteApplier installs the configured default and extra routes, restoring
+// any that are missing. The controller calls it at startup and on every
+// recovery round.
 type RouteApplier interface {
 	ApplyRoutes(ctx context.Context) error
 }
@@ -42,16 +44,21 @@ type RouteConfig struct {
 	SudoPath       string
 	DefaultGateway string
 	ExtraRoutes    []appconfig.ExtraRoute
-	Env            []string
-	Sudo           bool
-	Timeout        time.Duration
-	Logger         *slog.Logger
-	Runner         supervisor.CommandRunner
+	// ProcNetDir holds the kernel route tables; empty selects /proc/net.
+	ProcNetDir string
+	Env        []string
+	Sudo       bool
+	Timeout    time.Duration
+	Logger     *slog.Logger
+	Runner     supervisor.CommandRunner
 }
 
 func (c RouteConfig) normalized() RouteConfig {
 	if c.IPPath == "" {
 		c.IPPath = DefaultIPPath
+	}
+	if c.ProcNetDir == "" {
+		c.ProcNetDir = defaultProcNetDir
 	}
 	if c.SudoPath == "" {
 		c.SudoPath = supervisor.DefaultSudoPath
@@ -69,7 +76,8 @@ func (c RouteConfig) normalized() RouteConfig {
 }
 
 // ApplyRoutes validates and installs WDNS_DEFAULT_GATEWAY and WDNS_EXTRA_ROUTES
-// using `ip route replace` with a fixed argv and no shell.
+// using `ip route replace` with a fixed argv and no shell. Routes already in
+// the main table are left alone.
 func ApplyRoutes(ctx context.Context, cfg RouteConfig) error {
 	if ctx == nil {
 		return errNilRouteContext
@@ -91,6 +99,9 @@ func ApplyRoutes(ctx context.Context, cfg RouteConfig) error {
 		specs = append(specs, []string{"route", "replace", validated.Destination, "via", validated.Gateway})
 	}
 	for _, routeArgs := range specs {
+		if routeInstalled(cfg.ProcNetDir, routeArgs[2], routeArgs[4]) {
+			continue
+		}
 		cmdPath := cfg.IPPath
 		cmdArgs := routeArgs
 		if cfg.Sudo {

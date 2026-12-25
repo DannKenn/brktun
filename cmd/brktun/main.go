@@ -42,8 +42,7 @@ const (
 	traceURL           = "https://cloudflare.com/cdn-cgi/trace"
 	productionGostPath = "/usr/local/bin/gost"
 
-	defaultEgressPolicyPath   = "/etc/wdns/egress.nft"
-	defaultEgressPolicyPathWG = "/etc/wdns/egress-wg.nft"
+	defaultEgressPolicyPath = "/etc/wdns/egress.nft"
 
 	// logLevelControlFile is the hot-reload log-level control file inside
 	// the always-mounted state dir (host path: ./data/log-level). One bare
@@ -266,6 +265,7 @@ func runOnAddressWithDeps(ctx context.Context, plan *runtimePlan, address string
 		})
 		readiness = newReadinessServer(ctx, listener, check, logging.WithComponentLevels(readinessLogger, cfg.LogComponents))
 		readiness.setHFPConfig(hfpSpec, !cfg.ReadinessEnabled && hfpSpec.Enabled)
+		readiness.setHFPAuth(cfg.HFPZAuth)
 		defer readiness.close(ctx)
 	}
 	logger := newControllerLoggerWithSource(context.WithoutCancel(ctx), levelVar, cfg.LogSource)
@@ -295,7 +295,7 @@ func runOnAddressWithDeps(ctx context.Context, plan *runtimePlan, address string
 		return err
 	}
 	if cfg.Hev.Enabled {
-		stopHevOnce := launchHev(ctx, cfg.Hev, readiness, logger)
+		stopHevOnce := launchHev(ctx, cfg.Hev, !cfg.GostEnabled, readiness, logger)
 		var once sync.Once
 		stopHev := func() { once.Do(stopHevOnce) }
 		controller.SetPreShutdown(stopHev)
@@ -568,11 +568,6 @@ func (d startupDossier) logStartupDossier(ctx context.Context, logger *slog.Logg
 	if dnsAttr, ok := buildDNSDossierAttr("/etc/resolv.conf", true); ok {
 		attrs = append(attrs, dnsAttr)
 	}
-	if cfg.WGBootstrapConf != "" {
-		if wgAttr, ok := d.buildWireGuardDossierAttr(dctx, environ, 0, true, true); ok {
-			attrs = append(attrs, wgAttr)
-		}
-	}
 	attrs = append(attrs, buildWarpDossierAttr(dctx, cfg))
 	logging.Emit(ctx, logger, slog.LevelInfo, logging.Record{
 		Component: logging.ComponentGateway,
@@ -669,7 +664,7 @@ func (d startupDossier) logTransportDossierWithTrace(ctx, dctx context.Context, 
 	if dnsAttr, ok := buildDNSDossierAttr("/etc/resolv.conf", false); ok {
 		attrs = append(attrs, dnsAttr)
 	}
-	if wgAttr, ok := d.buildWireGuardDossierAttr(dctx, environ, wireguard.WGModeTransport, false, false); ok {
+	if wgAttr, ok := d.buildWireGuardDossierAttr(dctx, environ); ok {
 		attrs = append(attrs, wgAttr)
 	}
 	logging.Emit(ctx, logger, slog.LevelInfo, logging.Record{
@@ -858,35 +853,24 @@ func buildDNSDossierAttr(resolvPath string, includeMTime bool) (slog.Attr, bool)
 	return slog.Attr{Key: logKeyDNS, Value: slog.GroupValue(dnsAttrs...)}, true
 }
 
-func (d startupDossier) buildWireGuardDossierAttr(dctx context.Context, environ []string, mode wireguard.WGMode, includePhase, bootstrapConfigured bool) (slog.Attr, bool) {
-	bringer := wireguard.WGIfaceBringer{Env: environ, Mode: mode, Runner: d.wgRunner}
-	return buildWireGuardDossierAttrWith(dctx, includePhase, bootstrapConfigured, bringer.Status)
+func (d startupDossier) buildWireGuardDossierAttr(dctx context.Context, environ []string) (slog.Attr, bool) {
+	bringer := wireguard.WGIfaceBringer{Env: environ, Runner: d.wgRunner}
+	return buildWireGuardDossierAttrWith(dctx, bringer.Status)
 }
 
-func buildWireGuardDossierAttrWith(dctx context.Context, includePhase, bootstrapConfigured bool, statusFn func(context.Context) (wireguard.WGStatus, error)) (slog.Attr, bool) {
+func buildWireGuardDossierAttrWith(dctx context.Context, statusFn func(context.Context) (wireguard.WGStatus, error)) (slog.Attr, bool) {
 	status, err := statusFn(dctx)
 	if err != nil {
 		return slog.Attr{}, false
 	}
-	return wireGuardDossierAttr(status, includePhase, bootstrapConfigured, time.Now()), true
+	return wireGuardDossierAttr(status, time.Now()), true
 }
 
-func wireGuardDossierAttr(status wireguard.WGStatus, includePhase, bootstrapConfigured bool, now time.Time) slog.Attr {
+func wireGuardDossierAttr(status wireguard.WGStatus, now time.Time) slog.Attr {
 	if !status.Present {
-		wgAttrs := []slog.Attr{slog.String(logKeyState, "down")}
-		if includePhase {
-			phase := "not_configured"
-			if bootstrapConfigured {
-				phase = "retired"
-			}
-			wgAttrs = append(wgAttrs, slog.String(logKeyPhase, phase))
-		}
-		return slog.Attr{Key: logKeyWireGuard, Value: slog.GroupValue(wgAttrs...)}
+		return slog.Attr{Key: logKeyWireGuard, Value: slog.GroupValue(slog.String(logKeyState, "down"))}
 	}
 	wgAttrs := []slog.Attr{slog.String(logKeyState, "up")}
-	if includePhase {
-		wgAttrs = append(wgAttrs, slog.String(logKeyPhase, "pre-retire"))
-	}
 	if len(status.Addresses) > 0 {
 		wgAttrs = append(wgAttrs, slog.String(logKeyAddresses, strings.Join(status.Addresses, ",")))
 	}
@@ -1099,42 +1083,13 @@ func logEvents(ctx context.Context, logger *slog.Logger, events []contracts.Even
 	}
 }
 
-// parseUnderlayDevice extracts the device of the first IPv4 default route
-// (the path to the WG peer before wg0 exists). No interface name is ever
-// hardcoded in policy; this is the single resolution point.
-// parseDefaultRoute reads an IPv4 default interface from /proc/net/route
-// content (no child process: direct exec races our own zombie reaper,
-// which intermittently stole `ip route` and surfaced as
-// "waitid: no child processes"). Columns: Iface Destination Gateway Flags
-// RefCnt Use Metric Mask MTU Window IRTT. Selects the lowest-metric
-// RTF_UP default; IPv6 needs /proc/net/ipv6_route (unsupported here).
-func parseDefaultRoute(data []byte) (string, error) {
-	device, err := netpath.ParsePhysicalUnderlayDevice(data)
-	if err != nil {
-		return "", fmt.Errorf("parse default route: %w", err)
-	}
-	return device, nil
-}
-
-// resolveUnderlayDevice reads the default route without spawning (see
-// ParsePhysicalUnderlayDevice). A missing default fails closed after brief retries
-// (transient boot-time route flaps): without an underlay path, neither
-// the peer nor anything else is reachable.
-func resolveUnderlayDevice(ctx context.Context) (string, error) {
-	device, err := netpath.ResolvePhysicalUnderlayDevice(ctx)
-	if err != nil {
-		return "", fmt.Errorf("resolve underlay device: %w", err)
-	}
-	return device, nil
-}
-
 func assembleController(cfg config.Config, environ []string) (*runtime.Controller, error) {
 	return assembleControllerWithLogger(cfg, environ, nil, nil)
 }
 
 // assembleControllerWithLogger selects the lifecycle by transport. The
-// mode table is resolved first, so both-enabled and legacy-bootstrap
-// conflicts can never reach assembly (and so never any side effect).
+// mode table is resolved first, so a both-enabled conflict can never reach
+// assembly (and so never any side effect).
 func assembleControllerWithLogger(cfg config.Config, environ []string, logger *slog.Logger, levelWatch *logging.LevelWatch) (*runtime.Controller, error) {
 	transport, err := cfg.Transport()
 	if err != nil {
@@ -1245,6 +1200,7 @@ func dnsproxyStarter(cfg config.Config, env []string, logger *slog.Logger) dns.K
 			LocalDNS:         cfg.LocalDNS,
 			LocalDomains:     cfg.LocalDomains,
 			LocalCIDRs:       cfg.LocalCIDRs,
+			BlockedDomains:   blockedDomainsForConfig(cfg),
 		})
 	})
 }
@@ -1315,7 +1271,7 @@ func assembleWireGuardController(cfg config.Config, environ []string, logger *sl
 	default:
 		dnsOwnerName = "stub"
 	}
-	wg := wireguard.WGIfaceBringer{ConfPath: cfg.WireguardConfig, ConfData: wgConfData, Env: env, Logger: logger, Mode: wireguard.WGModeTransport, StubOwnsDNS: !cfg.KresdEnabled && !cfg.DnsproxyEnabled, DNSOwnerName: dnsOwnerName}
+	wg := wireguard.WGIfaceBringer{ConfPath: cfg.WireguardConfig, ConfData: wgConfData, Env: env, Logger: logger, StubOwnsDNS: !cfg.KresdEnabled && !cfg.DnsproxyEnabled, DNSOwnerName: dnsOwnerName}
 	return newController(runtime.ControllerConfig{
 		Transport:      config.TransportWireGuard,
 		LogSteadyState: !cfg.LogStateChangesOnly,
@@ -1396,6 +1352,23 @@ func newController(cfg runtime.ControllerConfig) (*runtime.Controller, error) {
 	return controller, nil
 }
 
+// cacheFlushModes disables both cache flush modes for a licensed WARP
+// registration, which is never flushed.
+func cacheFlushModes(cfg config.Config, logger *slog.Logger) (guarded, always bool) {
+	if cfg.LicenseKey.Empty() {
+		return cfg.CacheFlush, cfg.CacheFlushAlways
+	}
+	if cfg.CacheFlush || cfg.CacheFlushAlways {
+		logging.Emit(context.Background(), logger, slog.LevelWarn, logging.Record{
+			Component: logging.ComponentWarp,
+			Action:    logging.EventRecoveryEscalated,
+			Outcome:   logging.OutcomeFailure,
+			Message:   "CACHE_FLUSH is ignored while a WARP license key is configured",
+		})
+	}
+	return false, false
+}
+
 func buildWarpControllerConfig(cfg config.Config, environ []string, logger *slog.Logger, levelWatch *logging.LevelWatch, cliRunner supervisor.CommandRunner) (runtime.ControllerConfig, error) {
 	env := append([]string(nil), environ...)
 	startGost, proxy, err := assembleGost(cfg, traceURL, false, env, logger)
@@ -1412,16 +1385,6 @@ func buildWarpControllerConfig(cfg config.Config, environ []string, logger *slog
 		return runtime.ControllerConfig{}, fmt.Errorf("%w: %w", errCreateStubResolver, err)
 	}
 
-	egressPath := defaultEgressPolicyPath
-	var wgBringer wireguard.WireGuardBringer
-	var bootstrapWGPolicy runtime.EgressApplier
-	if cfg.WGBootstrapConf != "" {
-		var err error
-		egressPath, wgBringer, bootstrapWGPolicy, err = assembleWGBootstrap(cfg, env, logger)
-		if err != nil {
-			return runtime.ControllerConfig{}, err
-		}
-	}
 	var kresd dns.KresdStarter
 	var canaryAddr string
 	verifyStrictPolicy := netpath.VerifyStrictPolicyContentNoKresd
@@ -1434,8 +1397,13 @@ func buildWarpControllerConfig(cfg config.Config, environ []string, logger *slog
 		kresd = dnsproxyStarter(cfg, env, logger)
 	}
 	recoveryProfile := warpRecoverySettings(cfg.WarpAggressiveRecovery)
+	flushGuarded, flushAlways := cacheFlushModes(cfg, logger)
 	return runtime.ControllerConfig{
-		LogSteadyState: !cfg.LogStateChangesOnly,
+		CacheFlusher:         runtime.SudoCacheFlusher{Runner: supervisor.ProcessRunner{}, Env: env},
+		CacheFlush:           flushGuarded,
+		CacheFlushAlways:     flushAlways,
+		CacheFlushAlwaysTime: cfg.CacheFlushAlwaysTime,
+		LogSteadyState:       !cfg.LogStateChangesOnly,
 		DBus: runtime.DBusStarterFunc(func(ctx context.Context) (runtime.DBusBoundary, error) {
 			return runtime.StartDBus(ctx, runtime.DBusConfig{Path: "/usr/bin/dbus-daemon", Env: env, Sudo: true, Logger: logger})
 		}),
@@ -1445,10 +1413,14 @@ func buildWarpControllerConfig(cfg config.Config, environ []string, logger *slog
 		Gost: startGost,
 		EgressPolicy: runtime.EgressApplierFunc(func(ctx context.Context) error {
 			return netpath.ApplyEgressPolicy(ctx, netpath.EgressPolicyConfig{
-				PolicyPath:         egressPath,
+				PolicyPath:         defaultEgressPolicyPath,
 				LocalCIDRs:         cfg.LocalCIDRs,
 				LocalDNS:           cfg.LocalDNS,
 				AllowTunnelStubDNS: !cfg.KresdEnabled,
+				HevUDPPorts:        cfg.Hev.UDPPorts(),
+				UnderlayGateway:    cfg.WarpUnderlayGateway,
+				DefaultGateway:     cfg.DefaultGateway,
+				ExtraRoutes:        cfg.ExtraRoutes,
 				Env:                env,
 				Sudo:               true,
 				Logger:             logger,
@@ -1462,13 +1434,12 @@ func buildWarpControllerConfig(cfg config.Config, environ []string, logger *slog
 			return verifyStrictPolicy(ruleset)
 		}),
 		BootstrapPolicy: runtime.EgressApplierFunc(func(ctx context.Context) error {
-			return netpath.ApplyEgressPolicy(ctx, netpath.EgressPolicyConfig{PolicyPath: "/etc/wdns/bootstrap.nft", Env: env, Sudo: true, Logger: logger})
+			return netpath.ApplyEgressPolicy(ctx, netpath.EgressPolicyConfig{PolicyPath: "/etc/wdns/bootstrap.nft", UnderlayGateway: cfg.WarpUnderlayGateway, DefaultGateway: cfg.DefaultGateway, ExtraRoutes: cfg.ExtraRoutes, Env: env, Sudo: true, Logger: logger})
 		}),
-		BootstrapWGPolicy: bootstrapWGPolicy,
-		Routes:            routeApplier(cfg, env, logger),
-		Stub:              stub,
-		Kresd:             kresd,
-		DnsproxyEnabled:   cfg.DnsproxyEnabled,
+		Routes:          routeApplier(cfg, env, logger),
+		Stub:            stub,
+		Kresd:           kresd,
+		DnsproxyEnabled: cfg.DnsproxyEnabled,
 		ObserveRegistration: func(ctx context.Context) (runtime.RegistrationObservation, error) {
 			return runtime.ObserveRegistrationPrivilegedContext(ctx, warpStateDir, !cfg.LicenseKey.Empty(), cfg.RegisterWhenMDMExists, env)
 		},
@@ -1526,8 +1497,6 @@ func buildWarpControllerConfig(cfg config.Config, environ []string, logger *slog
 		LocalNTPAddr:              netpath.DefaultLocalNTPAddr,
 		Logger:                    logger,
 		LogLevelWatch:             levelWatch,
-		WireGuard:                 wgBringer,
-		WGSyncInterval:            cfg.WGSyncInterval,
 		TransportState:            netpath.FileTransportStateWriter{Path: netpath.DefaultTransportStatePath},
 	}, nil
 }
@@ -1567,67 +1536,14 @@ func warpRecoverySettings(aggressive bool) warpRecoveryProfile {
 	}
 }
 
-func bootstrapPath(path string) (string, error) {
-	const pinned = "/run/wg/wg0.conf"
-	if path != "ON" && filepath.Clean(path) != pinned {
-		return "", errInvalidWGBootstrapConf
-	}
-	return pinned, nil
-}
-
-func assembleWGBootstrap(cfg config.Config, env []string, logger *slog.Logger) (string, wireguard.WireGuardBringer, runtime.EgressApplier, error) {
-	confPath, err := bootstrapPath(cfg.WGBootstrapConf)
-	if err != nil {
-		return "", nil, nil, err
-	}
-	wg := wireguard.WGIfaceBringer{
-		ConfPath: confPath,
-		Env:      env,
-		Logger:   logger,
-	}
-	bootstrapWGPolicy := wireGuardBootstrapPolicy(wg, env, logger, "/run/wg")
-	return defaultEgressPolicyPathWG, wg, bootstrapWGPolicy, nil
-}
-
-func wireGuardBootstrapPolicy(wg wireguard.WGIfaceBringer, env []string, logger *slog.Logger, runtimeDir string) runtime.EgressApplier {
-	return runtime.EgressApplierFunc(func(ctx context.Context) error {
-		peerIP, peerPort, err := wg.PeerEndpoint()
-		if err != nil {
-			return fmt.Errorf("resolve WireGuard peer endpoint: %w", err)
-		}
-		underlayDev, err := resolveUnderlayDevice(ctx)
-		if err != nil {
-			return err
-		}
-		if err := writeWGPeerDefinition(runtimeDir, peerIP, peerPort, underlayDev); err != nil {
-			return err
-		}
-		return netpath.ApplyEgressPolicy(ctx, netpath.EgressPolicyConfig{PolicyPath: "/etc/wdns/bootstrap-wg.nft", Env: env, Sudo: true, Logger: logger})
-	})
-}
-
-func writeWGPeerDefinition(dir, peerIP, peerPort, underlayDev string) error {
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return fmt.Errorf("%w: %w", errCreateWGRuntimeDir, err)
-	}
-	peerDef := fmt.Sprintf("define WG_PEER_IP = %s;\ndefine WG_PEER_PORT = %s;\ndefine UNDERLAY_DEV = %s;\n", peerIP, peerPort, underlayDev)
-	if err := os.WriteFile(filepath.Join(dir, "wg-peer.nft"), []byte(peerDef), 0o600); err != nil {
-		return fmt.Errorf("%w: %w", errWriteWGPeerDef, err)
-	}
-	return nil
-}
-
 var (
-	errListenReadiness        = errors.New("listen for readiness")
-	errCreateWarpCLI          = errors.New("create warp-cli adapter")
-	errCreateStubResolver     = errors.New("create stub resolver")
-	errTraceMissingColoIP     = errors.New("trace missing colo/ip")
-	errParseGOSTArgs          = errors.New("parse GOST_ARGS")
-	errIPFamilyConflict       = errors.New("WARP_IPV4_DISABLE and WARP_IPV6_DISABLE cannot both be enabled")
-	errInlineWGIPv4Disable    = errors.New("WARP_IPV4_DISABLE requires IPv6 enabled in the inline WireGuard tunnel")
-	errInvalidWGBootstrapConf = errors.New("invalid WG_BOOTSTRAP_CONF")
-	errCreateWGRuntimeDir     = errors.New("create WireGuard runtime directory")
-	errWriteWGPeerDef         = errors.New("write WireGuard peer nft definition")
+	errListenReadiness     = errors.New("listen for readiness")
+	errCreateWarpCLI       = errors.New("create warp-cli adapter")
+	errCreateStubResolver  = errors.New("create stub resolver")
+	errTraceMissingColoIP  = errors.New("trace missing colo/ip")
+	errParseGOSTArgs       = errors.New("parse GOST_ARGS")
+	errIPFamilyConflict    = errors.New("WARP_IPV4_DISABLE and WARP_IPV6_DISABLE cannot both be enabled")
+	errInlineWGIPv4Disable = errors.New("WARP_IPV4_DISABLE requires IPv6 enabled in the inline WireGuard tunnel")
 )
 
 type traceStatusError struct {

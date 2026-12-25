@@ -238,6 +238,7 @@ type wgPeerFact struct {
 
 type wgOutputSeen struct {
 	loopback, tunnel, reply, dropV6 bool
+	statusReject                    bool
 	peers, ndp                      int
 	ndpDev                          string
 	peer                            wgPeerFact
@@ -251,6 +252,10 @@ func verifyWGOnlyOutput(rules []string) (wgPeerFact, error) {
 		switch rule {
 		case `oifname "lo" accept`:
 			seen.loopback = true
+		case `meta skgid "wdns-proxy" oifname "lo" tcp dport 8081 reject with tcp reset`,
+			`meta skgid 10800 oifname "lo" tcp dport 8081 reject with tcp reset`:
+			// Must precede the loopback accept to take effect.
+			seen.statusReject = !seen.loopback
 		case `oifname "wg0" accept`:
 			seen.tunnel = true
 		case "ct direction reply ct state established accept":
@@ -313,6 +318,9 @@ func (s *wgOutputSeen) notePeer(match []string, v6 bool) error {
 func (s *wgOutputSeen) complete() error {
 	if !s.loopback {
 		return errWGOutputNoLoopback
+	}
+	if !s.statusReject {
+		return errWGOutputNoStatusReject
 	}
 	if !s.tunnel {
 		return errWGOutputNoWG0

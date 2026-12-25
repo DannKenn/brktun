@@ -1324,8 +1324,17 @@ func (p *Process) wait(ctx context.Context, stdoutDone, stderrDone <-chan pipeRe
 	close(p.done)
 }
 
+// warpLicenseKey is the WARP+ key shape. warp-svc echoes a rejected key in its
+// own output without any marker logging.Redact could anchor on; UUIDs (8-4-4-4-12)
+// do not match.
+var warpLicenseKey = regexp.MustCompile(`\b[A-Za-z0-9]{8}-[A-Za-z0-9]{8}-[A-Za-z0-9]{8}\b`)
+
 func redactChildOutput(line string) string {
-	return logging.Redact(line)
+	line = logging.Redact(line)
+	if warpLicenseKey.MatchString(line) {
+		return warpLicenseKey.ReplaceAllString(line, "[redacted]")
+	}
+	return line
 }
 
 func (p *Process) control(ctx context.Context) {

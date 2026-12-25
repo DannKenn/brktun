@@ -5,9 +5,8 @@
 # child process ever runs without a policy loaded (no pre-policy window).
 #
 # Scope is deliberately narrower than "no policy" but wider than the
-# steady-state table in nft/egress.nft: it additionally allows the
-# controller's own TCP/443 probes (no tunnel exists yet) and DNS to the
-# sandbox-local stub below, while root operational traffic stays open.
+# steady-state table in nft/egress.nft: it additionally allows DNS to
+# the sandbox-local stub below, while root operational traffic stays open.
 # Rationale, from packet-level evidence (never guessed):
 #
 # - warp-svc performs captive-portal detection (cloudflareportal.com,
@@ -35,16 +34,9 @@
 #   for its WAN probe). Kresd and GOST are not started until AFTER the
 #   strict table replaces this one, so no data-plane DNS can escape
 #   during the bootstrap scope.
-# - The controller's own probes are TCP/443-only, verified in our own
-#   source (no guessing): TCPWANProbe to cloudflare.com:443
-#   (cmd/brktun/main.go: wanProbeTarget) and HTTPTraceProbe to
-#   https://cloudflare.com/cdn-cgi/trace, plus the proxy probe which
-#   rides localhost GOST. Pre-tunnel there is no CloudflareWARP
-#   interface yet, so that probe traffic must leave via eth0: without
-#   the tcp/443 accept below, the WAN probe times out and startup
-#   stalls forever (observed: endless wan.unavailable i/o timeout).
-#   This accept covers the controller only (skuid "warp"); root
-#   follows the open operational path documented above.
+# - The controller needs no underlay TCP in this scope: its WAN probe starts
+#   only after the strict table is loaded, and the "warp" UID gets no TCP/443
+#   accept here.
 # - NTP (UDP/123, warp-svc daemon-start chatter to time.cloudflare.com)
 #   is denied here permanently outside loopback: cold boot and reconnect
 #   were both verified working with non-loopback NTP dropped, so it is
@@ -86,9 +78,13 @@ flush table inet wdns_egress
 	}
 	chain output {
 		type filter hook output priority 0; policy accept;
+		# Proxy children (GOST, Hev: setgid wdns-proxy, gid 10800) never reach the
+		# local status listener.
+		meta skgid 10800 oifname "lo" tcp dport 8081 reject with tcp reset
+		# Nor do they use any of the bootstrap exceptions below.
+		meta skgid 10800 oifname != { "lo", "CloudflareWARP" } ct direction original drop
 		skuid "warp" oifname "lo" accept
 		skuid "warp" oifname "CloudflareWARP" accept
-		skuid "warp" tcp dport 443 accept
 		# Sandbox-local stub resolver at 10.53.0.1 (dummy interface,
 		# implemented in-process by the Go controller, forwarding only to
 		# 1.1.1.1/1.0.0.1). warp-svc discovers its "LAN resolver" from the

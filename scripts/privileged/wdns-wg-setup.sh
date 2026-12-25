@@ -1,193 +1,12 @@
 #!/bin/sh
-# Ephemeral DNS-crutch setup for wg0 from the mounted wg-quick
-# configuration: interface MTU/address, peer host route via the underlay,
-# DNS-ONLY resolver routes via the tunnel, a 127.0.0.2/127.0.0.3 shim to the
-# elected resolver, handshake verification, and atomic teardown.
-#
-# Design (proven live, B1/B2): wg0 carries bootstrap DNS ONLY. Warp data
-# stays direct; the tunnel never sees MASQUE volume, so VPN policers stay
-# quiet. After warp connects, --teardown removes routes AND shim together
-# (no orphan shim can fall back to WAN DNS), and the interface is deleted
-# by the caller. This helper NEVER installs a default route via wg0, and
-# deletes a stale one if present.
+# Root helper for the WireGuard transport (WIREGUARD_ENABLED=true): wg0
+# addressing and routing from the mounted wg-quick configuration, its
+# teardown, and a read-only status snapshot.
 set -eu
-
-conf=/run/wg/wg0.conf
-resolvers_file=/run/wg/dns-resolvers
-shim_table=wdns_wg_shim
 
 fail() {
 	printf '%s\n' "wdns-wg-setup: $*" >&2
 	exit 1
-}
-
-# NOTE: no top-level readability check here by design: --teardown and
-# --verify must work with the conf file GONE (mid-run deletion fails
-# closed, never half-configured). Modes that parse the file check it
-# themselves.
-
-read_config() {
-	# Read only the first IPv4 address and first peer Endpoint from their
-	# respective wg-quick sections; ignore blank lines and full-line comments.
-	config_values=$(awk '
-        /^[[:space:]]*\[/ {
-            section = $0
-            gsub(/[[:space:]]/, "", section)
-            next
-        }
-        /^[[:space:]]*#/ || /^[[:space:]]*;/ || /^[[:space:]]*$/ { next }
-        {
-            line = $0
-            sub(/[[:space:]]*[#;].*$/, "", line)
-            split(line, kv, "=")
-            key = kv[1]
-            value = substr(line, index(line, "=") + 1)
-            gsub(/^[[:space:]]+|[[:space:]]+$/, "", key)
-            gsub(/^[[:space:]]+|[[:space:]]+$/, "", value)
-            if (section == "[Interface]" && key == "Address" && address == "") {
-                address_count = split(value, addresses, ",")
-                for (i = 1; i <= address_count; i++) {
-                    gsub(/^[[:space:]]+|[[:space:]]+$/, "", addresses[i])
-                    if (addresses[i] ~ /^[0-9][0-9.]*\/[0-9]+$/) {
-                        address = addresses[i]
-                        break
-                    }
-                }
-            }
-            if (section == "[Peer]" && key == "Endpoint" && endpoint == "")
-                endpoint = value
-            # MTU is wg-quick spelling for the interface MTU; wg setconf
-            # rejects it, so it is consumed here for `ip link set mtu`.
-            # Absent MTU falls back to the shell default below (1280).
-            if (section == "[Interface]" && key == "MTU" && wgmtu == "")
-                wgmtu = value
-        }
-        END { print address "\t" endpoint "\t" wgmtu }
-    ' "${conf}")
-	addr=$(printf '%s\n' "${config_values}" | awk -F '\t' '{ print $1 }')
-	endpoint=$(printf '%s\n' "${config_values}" | awk -F '\t' '{ print $2 }')
-	mtu=$(printf '%s\n' "${config_values}" | awk -F '\t' '{ print $3 }')
-	[ -n "${addr}" ] || fail "no IPv4 Address found in [Interface] of ${conf}"
-	[ -n "${endpoint}" ] || fail "no Endpoint found in [Peer] of ${conf}"
-	# Default 1280: the kernel default (1420) blackholes on real Internet
-	# paths (observed live: handshake completes, data stalls one-way).
-	# Explicit MTU in the validated range wins; anything else fails closed.
-	if [ -z "${mtu}" ]; then
-		mtu="1280"
-	fi
-	case "${mtu}" in
-	'' | *[!0-9]*) fail "invalid Interface MTU: ${mtu}" ;;
-	*) ;;
-	esac
-	if [ "${mtu}" -lt 1280 ] || [ "${mtu}" -gt 9000 ]; then
-		fail "Interface MTU ${mtu} outside [1280, 9000]"
-	fi
-
-	case "${endpoint}" in
-	\[*\]:*)
-		fail "IPv6 endpoints are not supported by this IPv4 route setup"
-		;;
-	*:*)
-		peer_host=${endpoint%:*}
-		peer_port=${endpoint##*:}
-		;;
-	*)
-		fail "invalid peer Endpoint: ${endpoint}"
-		;;
-	esac
-	case "${peer_port}" in
-	'' | *[!0-9]*) fail "invalid peer port: ${peer_port}" ;;
-	*) ;;
-	esac
-	case "${peer_host}" in
-	'' | */* | *:*) fail "invalid peer host: ${peer_host}" ;;
-	*) ;;
-	esac
-
-	case "${peer_host}" in
-	*[!0-9.]*)
-		resolved=$(/usr/bin/getent ahostsv4 "${peer_host}" 2>/dev/null || true)
-		peer_ip=$(printf '%s\n' "${resolved}" | awk 'NR == 1 { print $1; exit }')
-		;;
-	*) peer_ip=${peer_host} ;;
-	esac
-	[ -n "${peer_ip}" ] || fail "could not resolve peer endpoint host: ${peer_host}"
-}
-
-valid_resolver() {
-	# Bare IPv4 only (no CIDR, no names): shim DNAT targets need literals.
-	case "$1" in
-	'' | */* | *:*) return 1 ;;
-	*) ;;
-	esac
-	case "$1" in
-	*[!0-9.]*) return 1 ;;
-	*) ;;
-	esac
-	return 0
-}
-
-dns_probe() {
-	# One DNS query for example.com A through the tunnel; exit 0 on any
-	# answer within 2s. Single packet per resolver: gentle by design, so
-	# VPN policers never notice the election.
-	/usr/bin/python3 -c '
-import socket, struct, sys, random
-ip = sys.argv[1]
-q = struct.pack(">HHHHHH", random.getrandbits(16), 0x0100, 1, 0, 0, 0)
-q += b"\x07example\x03com\x00\x00\x01\x00\x01"
-s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-s.settimeout(2)
-try:
-    s.sendto(q, (ip, 53))
-    s.recvfrom(512)
-except Exception:
-    sys.exit(1)
-' "$1" 2>/dev/null
-}
-
-install_shim() {
-	# Atomic single transaction: table create-if-missing, flush, chain,
-	# both warp self-DNS addresses to the elected resolver. A failed load
-	# keeps the old table, so no half-installed shim can leak.
-	command -v nft >/dev/null 2>&1 || fail "nftables unavailable for DNS shim"
-	nft -f - <<EOF || fail "could not install DNS shim"
-add table inet ${shim_table}
-flush table inet ${shim_table}
-add chain inet ${shim_table} out { type nat hook output priority dstnat; policy accept; }
-add rule inet ${shim_table} out udp dport 53 ip daddr 127.0.0.2 dnat to $1
-add rule inet ${shim_table} out tcp dport 53 ip daddr 127.0.0.2 dnat to $1
-add rule inet ${shim_table} out udp dport 53 ip daddr 127.0.0.3 dnat to $1
-add rule inet ${shim_table} out tcp dport 53 ip daddr 127.0.0.3 dnat to $1
-EOF
-}
-
-remove_shim() {
-	# Idempotent: absent table is the desired end state, not an error.
-	nft delete table inet "${shim_table}" 2>/dev/null || true
-}
-
-# warp-svc installs its own policy-routing rule (priority 32765: unmarked
-# packets -> its tunnel table) whose covering supernets SHADOW main-table
-# /32s the moment its tunnels start establishing (observed live: 1.1.1.1
-# resolving dev CloudflareWARP despite a main-table /32 via wg0). A pin
-# rule at priority 1000 forces these destinations to the main table no
-# matter what warp installs or deletes around it. Teardown must remove
-# every pin (a surviving pin would force post-wg0 DNS to main -> direct
-# WAN = leak).
-pin_main_table() {
-	# Priority 500 beats every observed warp rule (999, 32765) while
-	# losing only to the local table (0), which must stay first.
-	# Idempotent: a failed bring-up deletes wg0 without running
-	# --teardown, so pins from that attempt are still installed when the
-	# next relift calls us again; a bare `rule add` then fails EEXIST
-	# under set -e and every later relift dies the same way.
-	unpin_main_table "$1"
-	/usr/sbin/ip -4 rule add to "$1/32" lookup main pref 500
-}
-
-unpin_main_table() {
-	/usr/sbin/ip -4 rule del to "$1/32" lookup main pref 500 2>/dev/null || true
 }
 
 # Transport mode (WIREGUARD_ENABLED=true): wg0 is the permanent, ONLY
@@ -447,119 +266,12 @@ PYEOF
 }
 
 case "${1-}" in
---dns-only)
-	shift
-	[ -r "${conf}" ] || fail "cannot read ${conf}"
-	read_config
-	/usr/sbin/ip link set wg0 mtu "${mtu}"
-	default_routes=$(/usr/sbin/ip -4 route show default || true)
-	default_route_info=$(printf '%s\n' "${default_routes}" | awk '
-		/^default[[:space:]]/ {
-			gw = ""
-			dev = ""
-			for (i = 2; i <= NF; i++) {
-				if ($i == "via" && i + 1 <= NF && gw == "") {
-					gw = $(i + 1)
-					i++
-				} else if ($i == "dev" && i + 1 <= NF && dev == "") {
-					dev = $(i + 1)
-					i++
-				}
-			}
-			print gw "\t" dev
-			exit
-		}
-	')
-	gateway=$(printf '%s\n' "${default_route_info}" | awk -F '\t' '{ print $1 }')
-	default_dev=$(printf '%s\n' "${default_route_info}" | awk -F '\t' '{ print $2 }')
-	[ -n "${gateway}" ] || [ -n "${default_dev}" ] || fail "could not determine IPv4 default gateway or device"
-	/usr/sbin/ip -4 addr replace "${addr}" dev wg0
-	/usr/sbin/ip link set wg0 up
-	if [ -n "${gateway}" ]; then
-		/usr/sbin/ip -4 route replace "${peer_ip}/32" via "${gateway}"
-	else
-		/usr/sbin/ip -4 route replace "${peer_ip}/32" dev "${default_dev}"
-	fi
-	# Defense in depth: a stale default via wg0 from a previous life must
-	# never survive setup (DNS-only contract, gate S1).
-	/usr/sbin/ip -4 route del default dev wg0 2>/dev/null || true
-	if [ "$#" -eq 0 ]; then
-		# Elect: first well-known resolver answering through the tunnel
-		# wins (Cloudflare first: warp-native; Quad9 fallback).
-		elected=""
-		for candidate in 1.1.1.1 1.0.0.1 9.9.9.9; do
-			/usr/sbin/ip -4 route replace "${candidate}/32" dev wg0
-			set +e
-			dns_probe "${candidate}"
-			probe_rc=$?
-			set -e
-			if [ "${probe_rc}" -eq 0 ]; then
-				elected="${candidate}"
-			else
-				/usr/sbin/ip -4 route del "${candidate}/32" dev wg0 2>/dev/null || true
-			fi
-			[ -n "${elected}" ] && break
-		done
-		[ -n "${elected}" ] || fail "no DNS resolver answers through wg0 (fail-closed)"
-		set -- "${elected}"
-	fi
-	for resolver in "$@"; do
-		set +e
-		valid_resolver "${resolver}"
-		resolver_rc=$?
-		set -e
-		[ "${resolver_rc}" -eq 0 ] || fail "invalid resolver IP: ${resolver}"
-		/usr/sbin/ip -4 route replace "${resolver}/32" dev wg0
-	done
-	# The sandbox stub (kresd forward path) has FIXED upstreams
-	# (1.1.1.1/1.0.0.1, see defaultStubUpstreamPrimary/Secondary): they
-	# need tunnel routes regardless of the election outcome, or the stub
-	# falls back to direct WAN DNS and dies on the fail-closed drops
-	# (observed live: stub UDP timeouts -> warp racing never settles).
-	# Written to the resolvers file too, so teardown removes them.
-	for stub_upstream in 1.1.1.1 1.0.0.1; do
-		/usr/sbin/ip -4 route replace "${stub_upstream}/32" dev wg0
-	done
-	printf '%s\n' "$@" 1.1.1.1 1.0.0.1 >"${resolvers_file}"
-	# Pin every tunneled destination to the main table (peer + resolvers),
-	# deduplicated: re-adding an identical rule fails under set -e, and an
-	# unpinned destination is shadowed the moment warp's tunnels establish.
-	pinned=" ${peer_ip} "
-	pin_main_table "${peer_ip}"
-	while IFS= read -r pin_ip || [ -n "${pin_ip}" ]; do
-		[ -n "${pin_ip}" ] || continue
-		case "${pinned}" in
-		*" ${pin_ip} "*) ;;
-		*)
-			pin_main_table "${pin_ip}"
-			pinned="${pinned}${pin_ip} "
-			;;
-		esac
-	done <"${resolvers_file}"
-	install_shim "$1"
-	;;
---verify)
-	[ "$#" -eq 1 ] || fail "usage: wdns-wg-setup --verify"
-	# The first handshake starts only once data is queued, and the
-	# stimulus below was just sent by BringUp: allow slow peers a few
-	# seconds across retries instead of failing on one instant sample.
-	attempt=0
-	while [ "${attempt}" -lt 5 ]; do
-		handshakes=$(/usr/bin/wg show wg0 latest-handshakes || true)
-		if printf '%s\n' "${handshakes}" | awk '$2 > 0 { seen = 1 } END { exit !seen }'; then
-			exit 0
-		fi
-		attempt=$((attempt + 1))
-		sleep 2
-	done
-	fail "no WireGuard peer handshake observed"
-	;;
 --status)
 	[ "$#" -eq 1 ] || fail "usage: wdns-wg-setup --status"
-	# Read-only snapshot for the startup dossier: presence, addresses,
+	# Read-only snapshot: presence, addresses,
 	# peer endpoint, latest-handshake epoch and transfer counters as one
 	# JSON object. Exit 0 even when the interface is absent (absence is
-	# data: retired-by-design); nonzero only when the inspection tools
+	# data); nonzero only when the inspection tools
 	# themselves fail.
 	/usr/bin/python3 -c '
 import json, subprocess, sys
@@ -619,36 +331,6 @@ if len(transfer) >= 2:
 print(json.dumps(doc, sort_keys=True))
 '
 	;;
---teardown)
-	[ "$#" -eq 1 ] || fail "usage: wdns-wg-setup --teardown"
-	# Atomicity = fail-closed: routes AND shim die together, so no orphan
-	# shim can survive wg0 and fall back to WAN DNS (B2-A proof).
-	# Config parsing must be non-fatal here: a corrupt wg0.conf or an
-	# unresolvable peer hostname must never skip resolver/pin/shim cleanup.
-	if [ -r "${conf}" ]; then
-		set +e
-		peer_ip=$(
-			set -e
-			read_config
-			printf '%s\n' "${peer_ip}"
-		)
-		read_rc=$?
-		set -e
-		if [ "${read_rc}" -eq 0 ] && [ -n "${peer_ip}" ]; then
-			/usr/sbin/ip -4 route del "${peer_ip}/32" 2>/dev/null || true
-			unpin_main_table "${peer_ip}"
-		fi
-	fi
-	if [ -r "${resolvers_file}" ]; then
-		while IFS= read -r resolver || [ -n "${resolver}" ]; do
-			[ -n "${resolver}" ] || continue
-			/usr/sbin/ip -4 route del "${resolver}/32" dev wg0 2>/dev/null || true
-			unpin_main_table "${resolver}"
-		done <"${resolvers_file}"
-		rm -f "${resolvers_file}"
-	fi
-	remove_shim
-	;;
 --transport-up)
 	[ "$#" -eq 1 ] || fail "usage: wdns-wg-setup --transport-up"
 	if [ -f /run/wg/wg0-transport.conf ] && [ -r /run/wg/wg0-transport.conf ]; then
@@ -665,5 +347,5 @@ print(json.dumps(doc, sort_keys=True))
 	# Idempotent and conf-independent: works with the conf file gone.
 	transport teardown
 	;;
-*) fail "usage: wdns-wg-setup [--dns-only [resolver...]|--verify|--teardown|--status|--transport-up|--transport-teardown]" ;;
+*) fail "usage: wdns-wg-setup [--status|--transport-up|--transport-teardown]" ;;
 esac

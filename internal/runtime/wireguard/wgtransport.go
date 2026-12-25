@@ -64,18 +64,6 @@ const (
 	wgRouteFlagReject           = 0x200
 )
 
-// WGMode selects the WGIfaceBringer behaviour. The zero value is the
-// existing WARP-bootstrap DNS crutch, so every pre-existing caller keeps
-// its behaviour without naming a mode.
-type WGMode int
-
-const (
-	// WGModeBootstrap is the ephemeral WARP bootstrap crutch (unchanged).
-	WGModeBootstrap WGMode = iota
-	// WGModeTransport is the permanent full-tunnel transport.
-	WGModeTransport
-)
-
 // WGTransportPlan is the secret-free summary of a validated transport conf.
 type WGTransportPlan struct {
 	PeerIP      string
@@ -88,7 +76,7 @@ type WGTransportPlan struct {
 }
 
 // WGTransportBringer is the narrow controller-facing contract of the
-// transport mode.
+// transport.
 type WGTransportBringer interface {
 	WireGuardBringer
 	PrepareTransport(ctx context.Context) (WGTransportPlan, error)
@@ -116,6 +104,10 @@ func (w WGIfaceBringer) transportDir() string {
 		return w.RuntimeDir
 	}
 	return WGRuntimeDir
+}
+
+func (w WGIfaceBringer) runtimePath(name string) string {
+	return filepath.Join(w.transportDir(), name)
 }
 
 func (w WGIfaceBringer) readTransportConf() (wgTransportConf, error) {
@@ -571,21 +563,20 @@ func (w WGIfaceBringer) ResetAppliedConfHash() {
 	w.clearAppliedConfHash(context.Background())
 }
 
+// BringUp creates wg0 when missing, applies the staged configuration when it
+// changed and lets the helper install addresses and routes.
+func (w WGIfaceBringer) BringUp(ctx context.Context) error {
+	return w.bringUp(ctx, false)
+}
+
 // ForceBringUp re-applies WireGuard configuration unconditionally via `wg setconf`
 // even if `wg0` is already alive with an unchanged configuration hash (e.g., when
 // recovering from a stale handshake).
 func (w WGIfaceBringer) ForceBringUp(ctx context.Context) error {
-	if w.Mode == WGModeTransport {
-		return w.bringUpTransportWithForce(ctx, true)
-	}
-	return w.BringUp(ctx)
+	return w.bringUp(ctx, true)
 }
 
-func (w WGIfaceBringer) bringUpTransport(ctx context.Context) error {
-	return w.bringUpTransportWithForce(ctx, false)
-}
-
-func (w WGIfaceBringer) bringUpTransportWithForce(ctx context.Context, forceSetconf bool) error {
+func (w WGIfaceBringer) bringUp(ctx context.Context, forceSetconf bool) error {
 	wgTransportMu.Lock()
 	defer wgTransportMu.Unlock()
 
@@ -633,7 +624,8 @@ func (w WGIfaceBringer) bringUpTransportWithForce(ctx context.Context, forceSetc
 	return nil
 }
 
-func (w WGIfaceBringer) tearDownTransport(ctx context.Context) error {
+// TearDown removes the endpoint host route and the wg0 interface.
+func (w WGIfaceBringer) TearDown(ctx context.Context) error {
 	wgTransportMu.Lock()
 	defer wgTransportMu.Unlock()
 
@@ -660,37 +652,6 @@ func (w WGIfaceBringer) tearDownTransport(ctx context.Context) error {
 		return nil
 	}
 	return w.runWGCommand(ctx, "/usr/sbin/ip", "link", "del", "wg0")
-}
-
-// syncTransport is the transport-mode SyncConfTo: converge the staged copy
-// and the live interface onto a changed conf. An endpoint or underlay
-// change needs a policy reload and is refused loudly by stageTransport.
-func (w WGIfaceBringer) syncTransport(ctx context.Context, prevHash []byte) ([]byte, bool, error) {
-	wgTransportMu.Lock()
-	defer wgTransportMu.Unlock()
-
-	conf, err := w.stageTransport(ctx)
-	if err != nil {
-		return nil, false, err
-	}
-	sum := sha256.Sum256(conf.setconf())
-	newHash := sum[:]
-	changed := !bytes.Equal(prevHash, newHash)
-	alive, err := w.Alive(ctx)
-	if err != nil {
-		return nil, false, fmt.Errorf("check WireGuard interface: %w", err)
-	}
-	if alive && (changed || !w.appliedConfMatches(sum)) {
-		w.clearAppliedConfHash(ctx)
-		if err := w.runWGCommandQuiet(ctx, "/usr/bin/wg", "setconf", "wg0", w.runtimePath(wgSetconfName)); err != nil {
-			return nil, false, err
-		}
-		if err := w.runWGCommand(ctx, wgSetupHelperPath, "--transport-up"); err != nil {
-			return nil, false, err
-		}
-		w.recordAppliedConfHash(ctx, sum)
-	}
-	return newHash, changed, nil
 }
 
 // runWGCommandQuiet runs a pinned command and reports only its exit code.

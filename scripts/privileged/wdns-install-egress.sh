@@ -3,9 +3,10 @@
 #
 # Verifies a root-owned snapshot of a controller-rendered strict egress policy
 # (with optional operator-declared RFC1918 / 100.64.0.0/10 / fc00::/7 local
-# network and local DNS exceptions), installs it root-owned 0644 at
-# /etc/wdns/egress.nft (or /etc/wdns/egress-wg.nft), and loads it atomically
-# with `nft -f`.
+# network and local DNS exceptions, Hev UDP relay ports, the pinned underlay
+# gateway and configured route next hops), installs it root-owned 0644 at /etc/wdns/egress.nft, and loads it
+# atomically with `nft -f`. /etc/wdns/bootstrap.nft is also accepted, but may
+# differ from the installed file only by underlay gateway and route pin rules.
 set -eu
 
 die() {
@@ -13,18 +14,18 @@ die() {
 	exit "${2:-1}"
 }
 
-[ "$#" -eq 2 ] || die "usage: wdns-install-egress <staged-src> /etc/wdns/egress.nft" 1
+[ "$#" -eq 2 ] || die "usage: wdns-install-egress <staged-src> /etc/wdns/{egress,bootstrap}.nft" 1
 src=$1
 dst=$2
 
 eff_dst=${WDNS_EGRESS_DST:-/etc/wdns/egress.nft}
 if [ -z "${WDNS_EGRESS_DST:-}" ]; then
 	case "${dst}" in
-	/etc/wdns/egress.nft | /etc/wdns/egress-wg.nft)
+	/etc/wdns/egress.nft | /etc/wdns/bootstrap.nft)
 		eff_dst=${dst}
 		;;
 	*)
-		die "refusing dst ${dst} (must be /etc/wdns/egress.nft or /etc/wdns/egress-wg.nft)" 1
+		die "refusing dst ${dst} (must be /etc/wdns/egress.nft or /etc/wdns/bootstrap.nft)" 1
 		;;
 	esac
 else
@@ -44,18 +45,87 @@ trap 'rm -f "${tmp}" "${staged_dst}" "${backup}"' EXIT INT TERM
 chmod 0600 "${tmp}" || die "snapshot chmod failed" 1
 cp "${src}" "${tmp}" || die "snapshot copy failed" 1
 
-/usr/bin/python3 - "${tmp}" <<'PYEOF' || exit 1
+/usr/bin/python3 - "${tmp}" "${eff_dst}" <<'PYEOF' || exit 1
 import ipaddress
+import os
 import re
 import sys
 
-path = sys.argv[1]
+path, installed_path = sys.argv[1], sys.argv[2]
 try:
     with open(path, "r", encoding="utf-8") as fh:
         raw = fh.read(131072)
 except OSError as exc:
     sys.stderr.write(f"wdns-install-egress: cannot read snapshot: {exc}\n")
     sys.exit(1)
+
+# Rendered rules must have exactly the shapes the controller produces.
+OFF_TUNNEL = r'oifname != \{ "lo", "CloudflareWARP" \} ct direction original'
+PORTS = r"(?P<first>[1-9][0-9]{0,4})(?:-(?P<last>[1-9][0-9]{0,4}))?"
+PIN_RULES = (
+    re.compile(rf'\t\tmeta skuid 0 meta nfproto ipv4 {OFF_TUNNEL} rt ip nexthop != (?P<gw>[0-9.]+) drop comment "wdns-underlay-pin"'),
+    re.compile(rf'\t\tmeta skuid 0 meta nfproto ipv6 {OFF_TUNNEL} drop comment "wdns-underlay-pin"'),
+)
+# Route pins only ever drop: a scoped match list and an optional next hop.
+PIN_TARGET = r"(?:\{ [0-9a-f.:/, ]+ \}|[0-9a-f.:/]+)"
+ROUTE_RULES = (
+    re.compile(
+        rf"\t\tmeta nfproto ipv[46] {OFF_TUNNEL}(?: ip6? daddr (?:!= )?{PIN_TARGET})+"
+        rf'(?: rt ip6? nexthop != [0-9a-f.:]+)? drop comment "wdns-route-pin"'
+    ),
+)
+HEV_RULES = (
+    re.compile(rf'\t\tudp dport {PORTS} accept comment "wdns-hev-udp"'),
+    re.compile(rf'\t\tskuid "warp" udp sport {PORTS} ct direction reply ct state established accept comment "wdns-hev-udp"'),
+)
+
+
+PIN_MARKS = ("wdns-underlay-pin", "wdns-route-pin")
+
+
+def valid_rendered(line):
+    if "wdns-underlay-pin" in line:
+        patterns = PIN_RULES
+    elif "wdns-route-pin" in line:
+        patterns = ROUTE_RULES
+    else:
+        patterns = HEV_RULES
+    match = next(filter(None, (p.fullmatch(line) for p in patterns)), None)
+    if match is None:
+        return False
+    fields = match.groupdict()
+    if fields.get("gw"):
+        try:
+            ipaddress.IPv4Address(fields["gw"])
+        except ValueError:
+            return False
+    if fields.get("first"):
+        first = int(fields["first"])
+        if not first <= int(fields["last"] or first) <= 65535:
+            return False
+    return True
+
+
+for line in raw.split("\n"):
+    if any(mark in line for mark in PIN_MARKS + ("wdns-hev-udp",)) and not valid_rendered(line):
+        sys.stderr.write("wdns-install-egress: malformed rendered rule\n")
+        sys.exit(1)
+
+if os.path.basename(installed_path) == "bootstrap.nft":
+
+    def unpinned(text):
+        return [line for line in text.split("\n") if not any(mark in line for mark in PIN_MARKS)]
+
+    try:
+        with open(installed_path, "r", encoding="utf-8") as fh:
+            installed = fh.read(131072)
+    except OSError as exc:
+        sys.stderr.write(f"wdns-install-egress: cannot read installed bootstrap policy: {exc}\n")
+        sys.exit(1)
+    if unpinned(raw) != unpinned(installed):
+        sys.stderr.write("wdns-install-egress: bootstrap policy may differ only by underlay gateway and route pin rules\n")
+        sys.exit(1)
+    sys.exit(0)
 
 active_lines = []
 for line in raw.splitlines():

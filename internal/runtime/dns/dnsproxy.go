@@ -48,7 +48,10 @@ type DnsproxyConfig struct {
 	LocalDNS         []string
 	LocalDomains     []string
 	LocalCIDRs       []string
-	RuntimeDir       string
+	// BlockedDomains (and their subdomains) are forwarded to the bootstrap
+	// stub, which answers NXDOMAIN for them.
+	BlockedDomains []string
+	RuntimeDir     string
 }
 
 // Dnsproxy supervises an embedded AdGuard dnsproxy child process and satisfies
@@ -226,7 +229,7 @@ func adaptDnsproxyConfigWithInterfaces(interfaces func() ([]net.Interface, error
 	selected := selectKresdListenInterfaces(cfg.ListenInterfaces, externalInterfaceNames(ifaces))
 	resolved := resolveKresdListenTargets(selected, interfaceGlobalUnicastAddrs)
 	listenAddrs := buildDnsproxyListenAddrs(resolved)
-	return adaptDnsproxyConfigFile(configPath, cfg.RuntimeDir, listenAddrs, cfg.LocalDomains, cfg.LocalCIDRs, cfg.LocalDNS)
+	return adaptDnsproxyConfigFile(configPath, cfg.RuntimeDir, listenAddrs, cfg.LocalDomains, cfg.LocalCIDRs, cfg.LocalDNS, cfg.BlockedDomains)
 }
 
 func buildDnsproxyListenAddrs(resolved []string) []string {
@@ -253,12 +256,12 @@ func buildDnsproxyListenAddrs(resolved []string) []string {
 	return addrs
 }
 
-func adaptDnsproxyConfigFile(configPath, runtimeDir string, listenAddrs, localDomains, localCIDRs, localDNS []string) (string, error) {
+func adaptDnsproxyConfigFile(configPath, runtimeDir string, listenAddrs, localDomains, localCIDRs, localDNS, blockedDomains []string) (string, error) {
 	data, err := os.ReadFile(filepath.Clean(configPath))
 	if err != nil {
 		return "", fmt.Errorf("read dnsproxy configuration: %w", err)
 	}
-	adapted := adaptDnsproxyConfigContent(string(data), listenAddrs, localDomains, localCIDRs, localDNS)
+	adapted := appendDnsproxyBlockedDomains(adaptDnsproxyConfigContent(string(data), listenAddrs, localDomains, localCIDRs, localDNS), blockedDomains)
 	if adapted == string(data) {
 		return configPath, nil
 	}
@@ -376,6 +379,24 @@ func appendDnsproxyLocalUpstreams(content string, localDomains, localCIDRs, loca
 			extra = append(extra, fmt.Sprintf("  - \"[/%s/]%s\"", domain, server))
 		}
 	}
+	return appendDnsproxyUpstreamItems(content, extra)
+}
+
+func appendDnsproxyBlockedDomains(content string, domains []string) string {
+	if len(domains) == 0 {
+		return content
+	}
+	stub := net.JoinHostPort(DefaultStubIP, strconv.Itoa(DefaultStubPort))
+	extra := make([]string, 0, len(domains))
+	for _, domain := range domains {
+		extra = append(extra, fmt.Sprintf("  - \"[/%s/]%s\"", domain, stub))
+	}
+	return appendDnsproxyUpstreamItems(content, extra)
+}
+
+// appendDnsproxyUpstreamItems appends rendered list items to the top-level
+// "upstream:" list, creating it when absent.
+func appendDnsproxyUpstreamItems(content string, extra []string) string {
 	lines := strings.Split(content, "\n")
 	start, end, _ := findYAMLListBlock(lines, "upstream:")
 	if start < 0 {

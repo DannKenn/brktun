@@ -110,7 +110,7 @@ type runtimePlan struct {
 func activeComponents(cfg config.Config) map[string]bool {
 	return map[string]bool{
 		"warp":      cfg.WarpEnabled,
-		"wireguard": cfg.WireguardEnabled || cfg.WGBootstrapConf != "",
+		"wireguard": cfg.WireguardEnabled,
 		"gost":      cfg.GostEnabled,
 		"hev":       cfg.Hev.Enabled,
 		"kresd":     cfg.KresdEnabled,
@@ -143,7 +143,7 @@ func resolvePlan(environ []string, path string) (runtimePlan, error) {
 	}
 	p := runtimePlan{image: m, cfg: cfg, environ: config.MergeEnvSlice(environ, fileEnv)}
 	if !cfg.WarpEnabled {
-		p.environ = append(p.environ, "WARP_IPV4_DISABLE=", "WARP_IPV6_DISABLE=", "WG_BOOTSTRAP_CONF=")
+		p.environ = append(p.environ, "WARP_IPV4_DISABLE=", "WARP_IPV6_DISABLE=")
 	}
 	p.hfp, err = parseHFPMonitorEnv(p.environ)
 	if err != nil {

@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -48,7 +49,15 @@ type EgressPolicyConfig struct {
 	Grace              time.Duration
 	Sudo               bool
 	AllowTunnelStubDNS bool
-	Logger             *slog.Logger
+	// HevUDPPorts opens Hev's SOCKS5 UDP relay ("port" or "first-last").
+	HevUDPPorts string
+	// UnderlayGateway pins root's off-tunnel traffic to this IPv4 next hop.
+	UnderlayGateway string
+	// DefaultGateway and ExtraRoutes pin off-tunnel egress to the configured
+	// next hops.
+	DefaultGateway string
+	ExtraRoutes    []appconfig.ExtraRoute
+	Logger         *slog.Logger
 	// Runner executes nft invocations. Nil selects ProcessRunner (real
 	// execution); tests inject a stateful fake to prove table-state
 	// behavior without privilege.
@@ -95,7 +104,9 @@ func ApplyEgressPolicy(ctx context.Context, config EgressPolicyConfig) error {
 	if err != nil {
 		return err
 	}
-	if len(config.LocalCIDRs) > 0 || len(config.LocalDNS) > 0 || config.AllowTunnelStubDNS {
+	if len(config.LocalCIDRs) > 0 || len(config.LocalDNS) > 0 || config.AllowTunnelStubDNS ||
+		config.HevUDPPorts != "" || config.UnderlayGateway != "" ||
+		config.DefaultGateway != "" || len(config.ExtraRoutes) > 0 || policyFileHasManagedRules(canonical) {
 		return applyLocalEgressPolicy(ctx, config, canonical)
 	}
 	if err := runNftOneShot(ctx, config, []string{"-f", config.PolicyPath}, "egress-policy-load"); err != nil {
@@ -110,6 +121,12 @@ func applyLocalEgressPolicy(ctx context.Context, config EgressPolicyConfig, cano
 		return fmt.Errorf("%w %q: %w", errReadBaseEgressPolicy, canonicalPath, err)
 	}
 	rendered, err := RenderEgressPolicyWithOptions(string(baseBytes), config.LocalCIDRs, config.LocalDNS, config.AllowTunnelStubDNS)
+	if err == nil {
+		var pins []string
+		if pins, err = routePinRules(config.DefaultGateway, config.ExtraRoutes); err == nil {
+			rendered, err = renderManagedRules(rendered, config.HevUDPPorts, config.UnderlayGateway, pins)
+		}
+	}
 	if err != nil {
 		return fmt.Errorf("%w: %w", errRenderLocalEgressPolicy, err)
 	}
@@ -673,26 +690,24 @@ func verifyVIPPort53Rules(lines []string, vip string, warpAcceptLine int, allowT
 	return nil
 }
 
-// Match the complete expression, including the destination set. nft may
-// canonicalize the UID and reorder sets when listing the loaded table.
-var wanProbeRule = regexp.MustCompile(`^\s*(?:meta )?skuid (?:"warp"|[0-9]+) oifname != \{ (?:"lo", "CloudflareWARP"|"CloudflareWARP", "lo") \} ip daddr \{ ([0-9., ]+) \} tcp dport 443 accept(?: comment "wdns-wan-probe")?\s*$`)
+// Match the complete expression, including the proxy-group exclusion and the
+// destination set. nft may canonicalize the UID and GID and reorder sets when
+// listing the loaded table.
+var wanProbeRule = regexp.MustCompile(`^\s*(?:meta )?skuid (?:"warp"|[0-9]+) (?:meta )?skgid != (?:"wdns-proxy"|10800) oifname != \{ (?:"lo", "CloudflareWARP"|"CloudflareWARP", "lo") \} ip6? daddr \{ ([0-9a-f.:, ]+) \} tcp dport 443 accept(?: comment "wdns-wan-probe")?\s*$`)
 
+// IsAllowedWANProbeRule reports whether line is the WAN probe exception for
+// the complete set of one address family's default probe targets, denied to
+// proxy children.
 func IsAllowedWANProbeRule(line string) bool {
 	matches := wanProbeRule.FindStringSubmatch(line)
 	if len(matches) != 2 {
 		return false
 	}
-	parts := strings.Split(matches[1], ",")
-	if len(parts) != 3 {
-		return false
-	}
-	seen := make(map[string]bool, 3)
-	for _, raw := range parts {
-		ip := strings.TrimSpace(raw)
-		if ip != "1.1.1.1" && ip != "8.8.8.8" && ip != "9.9.9.9" {
-			return false
-		}
-		if seen[ip] {
+	targets := DefaultUnderlayProbeTargets()
+	seen := make(map[netip.Addr]bool, 3)
+	for raw := range strings.SplitSeq(matches[1], ",") {
+		ip, err := netip.ParseAddr(strings.TrimSpace(raw))
+		if err != nil || seen[ip] || !slices.Contains(targets, netip.AddrPortFrom(ip, 443).String()) {
 			return false
 		}
 		seen[ip] = true

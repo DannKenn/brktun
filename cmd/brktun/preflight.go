@@ -139,9 +139,7 @@ func validateWarpComponent(c *depChecker, cfg config.Config) {
 	}
 	c.require(compWarp, "/usr/share/dbus-1/system.conf", false)
 	c.require(compWarp, "/etc/wdns/bootstrap.nft", false)
-	if cfg.WGBootstrapConf == "" {
-		c.require(compWarp, defaultEgressPolicyPath, false)
-	}
+	c.require(compWarp, defaultEgressPolicyPath, false)
 	if len(cfg.LocalCIDRs)+len(cfg.LocalDNS) > 0 {
 		c.require(compWarp, netpath.DefaultEgressInstallerPath, true)
 	}
@@ -150,16 +148,6 @@ func validateWarpComponent(c *depChecker, cfg config.Config) {
 func validateWireguardComponent(c *depChecker, cfg config.Config) {
 	c.require(compWireguard, "/usr/bin/wg", true)
 	c.require(compWireguard, wireguard.WGSetupHelperPath, true)
-	if cfg.WGBootstrapConf != "" {
-		c.require(compWireguard, defaultEgressPolicyPathWG, false)
-		c.require(compWireguard, "/etc/wdns/bootstrap-wg.nft", false)
-		path, err := bootstrapPath(cfg.WGBootstrapConf)
-		if err == nil && c.require(compWireguard, path, false) {
-			_, _, err = (wireguard.WGIfaceBringer{ConfPath: filepath.Join(c.rootPath, path)}).PeerEndpoint()
-		}
-		c.invalid(compWireguard, err)
-		return
-	}
 	c.require(compWireguard, netpath.EgressPolicyPathWGOnly, false)
 	var data []byte
 	if cfg.WireguardTunnel.HasInline() {
@@ -185,7 +173,13 @@ func validateResolverComponent(c *depChecker, name string) {
 
 func resolverConfigPath(rootDir *os.Root, preferred, fallback string) string {
 	rel := strings.TrimPrefix(filepath.Clean(preferred), "/")
-	if _, err := rootDir.Stat(rel); err == nil || !errors.Is(err, os.ErrNotExist) {
+	info, err := rootDir.Stat(rel)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return preferred
+	}
+	// Mirror dns.ResolveDnsproxyConfigPath: an empty file or a directory left by
+	// a missing bind-mount source does not override the bundled configuration.
+	if err == nil && info.Mode().IsRegular() && info.Size() > 0 {
 		return preferred
 	}
 	fallbackRel := strings.TrimPrefix(filepath.Clean(fallback), "/")

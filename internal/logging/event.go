@@ -95,18 +95,15 @@ const (
 	EventWarpModeFallback         EventAction = "warp.mode_fallback"
 
 	// WireGuard interface and transport.
-	EventWireGuardInitialized     EventAction = "wireguard.initialized"
-	EventWireGuardConnected       EventAction = "wireguard.connected"
-	EventWireGuardDegraded        EventAction = "wireguard.degraded"
-	EventWireGuardRepaired        EventAction = "wireguard.repaired"
-	EventWireGuardRetired         EventAction = "wireguard.retired"
-	EventWireGuardFailed          EventAction = "wireguard.failed"
-	EventWireGuardConfigUpdated   EventAction = "wireguard.config_updated"
-	EventWireGuardConfigUnchanged EventAction = "wireguard.config_unchanged"
-	EventWireGuardDNSIgnored      EventAction = "wireguard.dns_ignored"
-	EventWireGuardCleanupFailed   EventAction = "wireguard.cleanup_failed"
-	EventWireGuardStimulusFailed  EventAction = "wireguard.stimulus_failed"
-	EventWireGuardHashFailed      EventAction = "wireguard.hash_failed"
+	EventWireGuardInitialized    EventAction = "wireguard.initialized"
+	EventWireGuardConnected      EventAction = "wireguard.connected"
+	EventWireGuardDegraded       EventAction = "wireguard.degraded"
+	EventWireGuardRepaired       EventAction = "wireguard.repaired"
+	EventWireGuardFailed         EventAction = "wireguard.failed"
+	EventWireGuardDNSIgnored     EventAction = "wireguard.dns_ignored"
+	EventWireGuardCleanupFailed  EventAction = "wireguard.cleanup_failed"
+	EventWireGuardStimulusFailed EventAction = "wireguard.stimulus_failed"
+	EventWireGuardHashFailed     EventAction = "wireguard.hash_failed"
 
 	// GOST proxy.
 	EventGostStarted       EventAction = "gost.started"
@@ -279,10 +276,7 @@ var eventCatalog = map[EventAction]EventSpec{
 	EventWireGuardConnected:           {Action: EventWireGuardConnected, DefaultComponent: ComponentWireGuard, DefaultMessage: "WireGuard tunnel verified"},
 	EventWireGuardDegraded:            {Action: EventWireGuardDegraded, DefaultComponent: ComponentWireGuard, DefaultMessage: "WireGuard tunnel degraded"},
 	EventWireGuardRepaired:            {Action: EventWireGuardRepaired, DefaultComponent: ComponentWireGuard, DefaultMessage: "WireGuard tunnel repaired"},
-	EventWireGuardRetired:             {Action: EventWireGuardRetired, DefaultComponent: ComponentWireGuard, DefaultMessage: "WireGuard bootstrap interface retired"},
 	EventWireGuardFailed:              {Action: EventWireGuardFailed, DefaultComponent: ComponentWireGuard, DefaultMessage: "WireGuard operation failed"},
-	EventWireGuardConfigUpdated:       {Action: EventWireGuardConfigUpdated, DefaultComponent: ComponentWireGuard, DefaultMessage: "WireGuard configuration updated"},
-	EventWireGuardConfigUnchanged:     {Action: EventWireGuardConfigUnchanged, DefaultComponent: ComponentWireGuard, DefaultMessage: "WireGuard configuration unchanged"},
 	EventWireGuardDNSIgnored:          {Action: EventWireGuardDNSIgnored, DefaultComponent: ComponentWireGuard, DefaultMessage: "WireGuard DNS directive ignored; kresd owns DNS resolution"},
 	EventWireGuardCleanupFailed:       {Action: EventWireGuardCleanupFailed, DefaultComponent: ComponentWireGuard, DefaultMessage: "WireGuard cleanup failed"},
 	EventWireGuardStimulusFailed:      {Action: EventWireGuardStimulusFailed, DefaultComponent: ComponentWireGuard, DefaultMessage: "WireGuard handshake stimulus failed"},

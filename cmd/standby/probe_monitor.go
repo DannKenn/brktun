@@ -62,7 +62,7 @@ func monitorSOCKSProbeWithCheck(ctx context.Context, server *standby.Server, cfg
 	ticker := time.NewTicker(cfg.Probe.Interval)
 	defer ticker.Stop()
 	maxAge := cfg.HFPObservationInterval * time.Duration(cfg.HFPMissedTolerance+1)
-	client := &http.Client{Timeout: max(cfg.HFPObservationInterval, 250*time.Millisecond)}
+	client := newHFPClient(cfg)
 	started := time.Now()
 	for ctx.Err() == nil {
 		primary, secondary := server.ProbeEndpoints()

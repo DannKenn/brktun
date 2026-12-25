@@ -10,6 +10,7 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -173,8 +174,15 @@ func (ops processOps) writeConfig(cfg config.HevConfig) (string, error) {
 	workers, ipv6Only, main, misc := cfg.NativeTuning()
 	_, writeErr := fmt.Fprintf(file, "main:\n  workers: %d\n  listen-address: '%s'\n  port: %d\n  listen-ipv6-only: %t\n%smisc:\n%s",
 		workers, cfg.Listen.Addr(), cfg.Listen.Port(), ipv6Only, main, misc)
+	if writeErr == nil && cfg.Auth.Enabled() {
+		_, writeErr = fmt.Fprintf(file, "auth:\n  username: %s\n  password: %s\n",
+			yamlQuote(cfg.Auth.Username), yamlQuote(cfg.Auth.Password.Reveal()))
+	}
 	if err := errors.Join(writeErr, file.Close()); err != nil {
 		return "", errors.Join(err, ops.remove(file.Name()))
 	}
 	return file.Name(), nil
 }
+
+// yamlQuote renders a validated single-line value as a single-quoted scalar.
+func yamlQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", "''") + "'" }

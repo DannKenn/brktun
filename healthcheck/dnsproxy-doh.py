@@ -155,6 +155,10 @@ def probe_doh_endpoint(url: str, qname: str, timeout: float = DEFAULT_TIMEOUT) -
     return True, url
 
 
+def _usable_config(path: Path) -> bool:
+    return path.is_file() and path.stat().st_size > 0
+
+
 def resolve_config_path(explicit: str | None = None) -> Path:
     if explicit:
         return Path(explicit)
@@ -162,10 +166,10 @@ def resolve_config_path(explicit: str | None = None) -> Path:
     if env_config and env_config != DEFAULT_CONFIG:
         return Path(env_config)
     default = Path(DEFAULT_CONFIG)
-    if default.exists():
+    if _usable_config(default):
         return default
     fallback = Path(FALLBACK_CONFIG)
-    if fallback.exists():
+    if _usable_config(fallback):
         return fallback
     if env_config:
         return Path(env_config)

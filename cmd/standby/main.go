@@ -200,6 +200,9 @@ func runWithLogger(ctx context.Context, args []string, logger *slog.Logger, out 
 	if cfg.HFPPrimaryURL != "" && !seenFlags["hfp-poll-interval"] {
 		cfg.HFPPollInterval = cfg.HFPObservationInterval
 	}
+	if cfg.HFPAuth, err = standbyHFPZAuth(values); err != nil {
+		return err
+	}
 	cfg.EventDir = *eventDir
 	cfg.RecoveryThreshold, cfg.RecoveryWindow = *recoveryThreshold, *recoveryWindow
 	cfg.TimeZone = valuesOr(values, "FAILOVER_TIME_ZONE", cfg.TimeZone)
@@ -398,7 +401,7 @@ func monitorHFP(ctx context.Context, server *standby.Server, cfg standby.Config,
 	started := time.Now()
 	ticker := time.NewTicker(cfg.HFPPollInterval)
 	defer ticker.Stop()
-	httpClient := &http.Client{Timeout: max(cfg.HFPObservationInterval, 250*time.Millisecond)}
+	httpClient := newHFPClient(cfg)
 	var loss hfpLoss
 	var hadPrimaryErr, hadStandbyErr bool
 	var hfpLogger *slog.Logger
@@ -600,6 +603,48 @@ func applyStandbyEnvDefaults(
 
 // configuredValue reads a YAML-derived failover setting first and falls back
 // to the legacy environment variable when the key is absent.
+// standbyHFPZAuth reads the /hfpz pair with the same YAML-over-environment
+// precedence as other frontend settings, keeping the values untrimmed.
+func standbyHFPZAuth(values map[string]string) (config.BasicCredentials, error) {
+	merged := config.ParseEnvSlice(os.Environ())
+	for key, value := range values {
+		if value != "" {
+			merged[key] = value
+		}
+	}
+	auth, err := config.ParseHFPZCredentials(merged)
+	if err != nil {
+		return auth, fmt.Errorf("parse HFP credentials: %w", err)
+	}
+	return auth, nil
+}
+
+// newHFPClient builds the HFP observation poller. Redirects are not followed,
+// so credentials are only ever sent to the configured URLs.
+func newHFPClient(cfg standby.Config) *http.Client {
+	client := &http.Client{Timeout: max(cfg.HFPObservationInterval, 250*time.Millisecond)}
+	if cfg.HFPAuth.Enabled() {
+		client.Transport = basicAuthTransport{auth: cfg.HFPAuth, next: http.DefaultTransport}
+		client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	}
+	return client
+}
+
+type basicAuthTransport struct {
+	auth config.BasicCredentials
+	next http.RoundTripper
+}
+
+func (t basicAuthTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	req = req.Clone(req.Context())
+	req.SetBasicAuth(t.auth.Username, t.auth.Password.Reveal())
+	resp, err := t.next.RoundTrip(req)
+	if err != nil {
+		return nil, fmt.Errorf("authenticated HFP request: %w", err)
+	}
+	return resp, nil
+}
+
 func configuredValue(values map[string]string, key, fallback string) string {
 	if raw := strings.TrimSpace(values[key]); raw != "" {
 		return raw
